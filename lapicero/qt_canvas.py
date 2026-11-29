@@ -6,18 +6,18 @@ The view shows the document from ``offset`` (top-left, never negative) at
 
 import json
 import math
-import struct
-import sys
 import time
-from array import array
-from itertools import chain
 
-from PySide6.QtCore import (QBuffer, QByteArray, QDataStream, QIODevice, QMimeData, QPointF, QRectF, Qt,
-                            QEvent, QTimer, Signal)
+from PySide6.QtCore import QBuffer, QIODevice, QMimeData, QPointF, QRectF, Qt, QEvent, QTimer, Signal
 from PySide6.QtGui import (QColor, QCursor, QImage, QPainter, QPainterPath, QPainterPathStroker, QPen, QTransform,
                            QPixmap, QPointingDevice, QPolygonF)
 from PySide6.QtWidgets import QApplication, QGridLayout, QScrollBar, QWidget
 
+from .canvas_selection import (HANDLE_REACH, ROTATE_OFFSET, drag_params, frame_rect, handle_at, handle_positions,
+                               image_contains, image_corners, item_geometry, shifted, transformed)
+from .canvas_tiles import TileCache
+from .ink_outline import (OUTLINE_TOLERANCE, add_outline, clamp_pressure, ink_width, new_outline_path,
+                          outline_polygon, pressure_outline, pressure_samples)
 from .model import Note, NoteFormatError, PlacedImage, Stroke, pressure_width
 from .shapes import DIAGRAM_KINDS, SHAPE_KINDS, diagram_strokes, edit_shape, normalize_shape, shape_points
 
@@ -27,16 +27,8 @@ CLIPBOARD_MIME = "application/x-lapicero-strokes"
 PASTE_STEP = 20.0
 PASTE_MARGIN = 40.0  # Distance from the view's top-left corner for pasted pictures.
 HANDLE = 4.0  # Half-size of a selection handle, in screen pixels.
-HANDLE_REACH = 9.0  # Pointer distance that grabs a handle, in screen pixels.
-FRAME_PAD = 4.0  # Gap between the ink and its selection frame, in screen pixels.
-ROTATE_OFFSET = 24.0  # Rotate handle distance above the frame, in screen pixels.
-MIN_EXTENT = 4.0  # Smallest width/height a handle can squeeze a selection to.
-SNAP_DEGREES = 15.0  # Shift-rotation step.
 HALO_COLOR = QColor(150, 150, 150, 140)
 FRAME_COLOR = "#7a7a7a"
-# Edge/corner handle -> (horizontal direction, vertical direction).
-HANDLES = {"nw": (-1, -1), "n": (0, -1), "ne": (1, -1), "e": (1, 0),
-           "se": (1, 1), "s": (0, 1), "sw": (-1, 1), "w": (-1, 0)}
 HANDLE_CURSORS = {"nw": Qt.CursorShape.SizeFDiagCursor, "se": Qt.CursorShape.SizeFDiagCursor,
                   "ne": Qt.CursorShape.SizeBDiagCursor, "sw": Qt.CursorShape.SizeBDiagCursor,
                   "n": Qt.CursorShape.SizeVerCursor, "s": Qt.CursorShape.SizeVerCursor,
@@ -75,169 +67,6 @@ SELECTION_COLOR = "#2f7de1"
 ASK_COLOR = "#2f4fd8"  # The theme accent: the region a question is about.
 
 
-def pressure_samples(points, pressures, width, first, last):
-    """Discs (center, radius) along the smoothed curve of InkCanvas._path.
-
-    Segment i (1-based) runs from the midpoint before points[i] to the one after
-    it, with points[i] as control. Returns the start of segment `first` plus two
-    samples per segment up to `last`, so consecutive ranges join seamlessly.
-    """
-    radius = lambda p: pressure_width(width, p) / 2
-    n = len(points)
-
-    def boundary(i):  # Start of segment i (= end of segment i - 1).
-        if i <= 1:
-            return points[0], pressures[0]
-        if i >= n:
-            return points[-1], pressures[-1]
-        return (((points[i - 1][0] + points[i][0]) / 2, (points[i - 1][1] + points[i][1]) / 2),
-                (pressures[i - 1] + pressures[i]) / 2)
-
-    start, start_p = boundary(first)
-    samples = [(start, radius(start_p))]
-    for i in range(first, last + 1):
-        control, control_p = points[i], pressures[i]
-        end, end_p = boundary(i + 1)
-        for t in (.5, 1.0):
-            a, b, c = (1 - t) ** 2, 2 * t * (1 - t), t * t
-            samples.append(((a * start[0] + b * control[0] + c * end[0],
-                             a * start[1] + b * control[1] + c * end[1]),
-                            radius(a * start_p + b * control_p + c * end_p)))
-        start, start_p = end, end_p
-    return samples
-
-
-def new_outline_path():
-    path = QPainterPath()
-    path.setFillRule(Qt.FillRule.WindingFill)
-    return path
-
-
-OUTLINE_TOLERANCE = .03  # Largest gap, in document units, between a round cap and its polygon.
-
-
-INNER_PIVOT = .35  # Radians: sharper inner bends pivot on the disc center.
-
-
-def _arc(points, center, r, start, sweep):
-    """Append the arc after its start point: from angle start, turning by sweep."""
-    step = 2 * math.acos(max(-1.0, 1 - OUTLINE_TOLERANCE / r)) if r > OUTLINE_TOLERANCE else math.pi / 2
-    n = max(1, math.ceil(abs(sweep) / step))
-    cx, cy, cos, sin = center[0], center[1], math.cos, math.sin
-    for k in range(1, n + 1):
-        angle = start + sweep * k / n
-        points.append((cx + r * cos(angle), cy + r * sin(angle)))
-
-
-def _polygon(points):
-    """QPolygonF from (x, y) tuples, read in bulk: one QPointF per vertex from
-    Python cost more than all the outline math."""
-    coordinates = array("d", chain.from_iterable(points))
-    if sys.byteorder == "big":
-        coordinates.byteswap()
-    data = QByteArray(struct.pack("<I", len(points)) + coordinates.tobytes())  # Must outlive the stream.
-    stream = QDataStream(data, QIODevice.OpenModeFlag.ReadOnly)
-    stream.setByteOrder(QDataStream.ByteOrder.LittleEndian)
-    stream.setFloatingPointPrecision(QDataStream.FloatingPointPrecision.DoublePrecision)
-    polygon = QPolygonF()
-    stream >> polygon
-    return polygon
-
-
-def _turn(angle):
-    """An angle difference folded into (-pi, pi]."""
-    return angle - 2 * math.pi * math.ceil((angle - math.pi) / (2 * math.pi))
-
-
-def outline_polygon(samples):
-    """One closed polygon covering discs at samples joined by tangent hulls.
-
-    It follows the left tangents forward, around the last disc, back along the
-    right tangents and around the first disc, always turning the same way, with
-    round arcs on the outside of bends. Inside a bend the tangents cross and
-    loop with the same orientation, so the nonzero fill keeps them solid. One
-    polygon per stroke fills much faster than a union of hundreds of discs.
-    """
-    kept = []
-    for center, r in samples:  # Drop discs inside a neighbor; their hulls are covered too.
-        if kept and math.dist(kept[-1][0], center) <= r - kept[-1][1]:
-            kept.pop()
-            while kept and math.dist(kept[-1][0], center) <= r - kept[-1][1]:
-                kept.pop()
-        if kept and math.dist(kept[-1][0], center) <= kept[-1][1] - r:
-            continue
-        kept.append((center, r))
-    if len(kept) == 1:
-        (center, r), = kept
-        points = [(center[0] + r, center[1])]
-        _arc(points, center, r, 0.0, -2 * math.pi)
-        return _polygon(points)
-    atan2, acos, dist, cos, sin = math.atan2, math.acos, math.dist, math.cos, math.sin
-    edges = [(atan2(b[1] - a[1], b[0] - a[0]), acos((ra - rb) / dist(a, b)))
-             for (a, ra), (b, rb) in zip(kept, kept[1:])]  # Tangent (theta, phi) per hull.
-    theta, phi = edges[0]
-    (cx, cy), r = kept[0]
-    left = [(cx + r * cos(theta + phi), cy + r * sin(theta + phi))]
-    right = [(cx + r * cos(theta - phi), cy + r * sin(theta - phi))]
-    last = len(kept) - 1
-    for i in range(1, last + 1):
-        (cx, cy), r = kept[i]
-        theta, phi = edges[i - 1]
-        left_in, right_in = theta + phi, theta - phi
-        left.append((cx + r * cos(left_in), cy + r * sin(left_in)))
-        right.append((cx + r * cos(right_in), cy + r * sin(right_in)))
-        if i == last:
-            break
-        theta, phi = edges[i]
-        # Outside a bend the tangents part: round it. Inside they cross and loop
-        # with the outline's own orientation, which stays filled; sharp inner
-        # bends pivot on the center, like a stroker's inner join.
-        for side, start, end, outward in ((left, left_in, theta + phi, -1), (right, right_in, theta - phi, 1)):
-            sweep = _turn(end - start)
-            if abs(sweep) * r <= OUTLINE_TOLERANCE:
-                continue  # Both tangents meet at one point, within tolerance.
-            if sweep * outward > 0:
-                _arc(side, (cx, cy), r, start, sweep)
-            else:
-                if -sweep * outward > INNER_PIVOT:
-                    side.append((cx, cy))
-                side.append((cx + r * cos(end), cy + r * sin(end)))
-    theta, phi = edges[-1]
-    _arc(left, kept[-1][0], kept[-1][1], theta + phi, -2 * phi)  # Around the end, to the right tangent.
-    left.extend(reversed(right[:-1]))
-    theta, phi = edges[0]
-    _arc(left, kept[0][0], kept[0][1], theta - phi, -(2 * math.pi - 2 * phi))  # Around the start, back.
-    return _polygon(left)
-
-
-def add_outline(path, samples):
-    """Add the closed outline of consecutive pressure samples to a path."""
-    path.addPolygon(outline_polygon(samples))
-    path.closeSubpath()
-    return path
-
-
-def pressure_outline(stroke):
-    """Filled outline of a pressure stroke along the smoothed curve of InkCanvas._path."""
-    points = stroke.points
-    return add_outline(new_outline_path(),
-                       pressure_samples(points, stroke.pressures, stroke.width, 1, len(points) - 1))
-
-
-def clamp_pressure(pressure):
-    """0..1 tablet pressure, or None for missing or non-finite readings."""
-    if pressure is None or not math.isfinite(pressure):
-        return None
-    return max(0.0, min(1.0, pressure))
-
-
-def ink_width(stroke):
-    """Widest painted width of a stroke, including pressure."""
-    if stroke.pressures is None:
-        return stroke.width
-    return pressure_width(stroke.width, max(stroke.pressures))
-
-
 def qcolor(color):
     """Convert stored #RRGGBB or #RRGGBBAA to QColor (Qt reads 9 digits as #AARRGGBB)."""
     result = QColor(color[:7])
@@ -269,8 +98,6 @@ class InkCanvas(QWidget):
     MIN_ASK_SIDE = 8.0  # Smallest ask rectangle side, in screen pixels.
     SHAPES = SHAPE_KINDS
     DIAGRAMS = DIAGRAM_KINDS  # Engineering elements: drawn like shapes, as several strokes.
-    TILE = 256  # Side of a cached page tile, in widget pixels.
-    MAX_TILES = 128  # Cached tiles kept; the farthest from the view are dropped first.
     EDGE_MARGIN = 48  # Widget pixels from an edge where dragging scrolls the view.
     EDGE_SPEED = 900  # Widget pixels per second at the very edge (or beyond it).
 
@@ -314,7 +141,7 @@ class InkCanvas(QWidget):
         self._centerlines = {}  # Halo paths of pressure strokes (see _centerline).
         self._boxes = {}  # Culling bounds per stroke (see _box), without building outlines.
         self._paste_count = 0
-        self._handle = None  # Grabbed selection handle (see HANDLES, or "rotate").
+        self._handle = None  # Grabbed selection handle (see canvas_selection.HANDLES, or "rotate").
         # While dragging a selection, its cached ink is drawn through _drag_transform;
         # transformed strokes are only built once, on release.
         self._drag_point = None
@@ -329,14 +156,8 @@ class InkCanvas(QWidget):
         # Optional Library-like object: store_image(bytes) -> key, image_path(key) -> Path.
         self.image_store = None
         self._pixmaps = {}
-        # Paper, pictures and settled ink, pre-rendered in TILE-sized squares of the
-        # zoomed document (see _sync_tiles). Repainting a page of pressure ink took
-        # ~200 ms, so scrolling, erasing and the toolbar fade lagged.
-        self._tiles = {}
-        self._tile_key = None
-        self._tile_strokes = ()
-        self._tile_images = ()
-        self._tile_excluded = frozenset()
+        # Paper, pictures and settled ink, pre-rendered in tiles (see TileCache).
+        self._tiles = TileCache(self)
         self._tablet_time = float("-inf")
         self._hold = QTimer(self)
         self._hold.setSingleShot(True)
@@ -572,7 +393,7 @@ class InkCanvas(QWidget):
         if not visible.contains(QPointF(left + dx, top + dy)):
             dx = visible.left() + 2 * PASTE_STEP * self._paste_count - left
             dy = visible.top() + 2 * PASTE_STEP * self._paste_count - top
-        pasted = [self._shifted(item, dx, dy) for item in (*strokes, *images)]
+        pasted = [shifted(item, dx, dy) for item in (*strokes, *images)]
         self.set_mode("select")
         self.note.replace([*self.note.strokes, *pasted[:len(strokes)]],
                           [*self.note.images, *pasted[len(strokes):]])
@@ -606,50 +427,17 @@ class InkCanvas(QWidget):
         self.update()
         return True
 
-    @staticmethod
-    def _image_corners(image):
-        """Corners of a picture after its rotation about the center."""
-        cx, cy = image.x + image.width / 2, image.y + image.height / 2
-        a = math.radians(image.angle)
-        cos, sin = math.cos(a), math.sin(a)
-        return [(cx + dx * cos - dy * sin, cy + dx * sin + dy * cos)
-                for dx, dy in ((-image.width / 2, -image.height / 2), (image.width / 2, -image.height / 2),
-                               (image.width / 2, image.height / 2), (-image.width / 2, image.height / 2))]
-
     def _item_rect(self, item):
         """Painted bounds: ink includes its pen width; pictures include rotation."""
         if isinstance(item, PlacedImage):
-            return QPolygonF([QPointF(*c) for c in self._image_corners(item)]).boundingRect()
+            return QPolygonF([QPointF(*c) for c in image_corners(item)]).boundingRect()
         return self._entry(item)[1]
 
-    def _image_contains(self, image, x, y):
-        cx, cy = image.x + image.width / 2, image.y + image.height / 2
-        a = -math.radians(image.angle)
-        dx, dy = x - cx, y - cy
-        ux, uy = dx * math.cos(a) - dy * math.sin(a), dx * math.sin(a) + dy * math.cos(a)
-        return abs(ux) <= image.width / 2 and abs(uy) <= image.height / 2
-
-    @staticmethod
-    def _shifted(item, dx, dy):
-        if isinstance(item, PlacedImage):
-            return item.moved(dx, dy)
-        return item.with_points((x + dx, y + dy) for x, y in item.points)
-
     def _geometry(self, items):
-        """Bounds of the stroke points and picture corners (no pen width)."""
-        points = [p for item in items for p in (
-            self._image_corners(item) if isinstance(item, PlacedImage) else item.points)]
-        xs, ys = [x for x, _ in points], [y for _, y in points]
-        return QRectF(QPointF(min(xs), min(ys)), QPointF(max(xs), max(ys)))
+        return item_geometry(items)
 
     def _frame(self):
-        """Dashed selection frame, following the selection while it is dragged."""
-        items = self.selection
-        pad = max([i.width / 2 for i in items if isinstance(i, Stroke)], default=0) + FRAME_PAD / self.zoom
-        geometry = self._drag_geometry if self._drag_geometry is not None else self._geometry(items)
-        if self._drag_transform is not None:
-            geometry = self._drag_transform.mapRect(geometry)
-        return geometry.adjusted(-pad, -pad, pad, pad)
+        return frame_rect(self.selection, self.zoom, self._drag_geometry, self._drag_transform)
 
     def _selection_rect(self):
         return self._frame()
@@ -658,87 +446,17 @@ class InkCanvas(QWidget):
         """Document positions of the eight resize handles and the rotate handle."""
         if not self.selection:
             return {}
-        frame = self._frame()
-        center = frame.center()
-        handles = {name: (center.x() + dx * frame.width() / 2, center.y() + dy * frame.height() / 2)
-                   for name, (dx, dy) in HANDLES.items()}
-        handles["rotate"] = (center.x(), frame.top() - ROTATE_OFFSET / self.zoom)
-        return handles
+        return handle_positions(self._frame(), self.zoom)
 
     def _handle_at(self, point):
-        """Handle under a document point. The core of the selection belongs to
-        moving, so small shapes stay draggable while handles win near the edges."""
         if not self.selection:
             return None
-        reach = HANDLE_REACH / self.zoom
-        rect = self._geometry(self.selection)
-        dx, dy = min(reach, rect.width() / 4), min(reach, rect.height() / 4)
-        if rect.adjusted(dx, dy, -dx, -dy).contains(QPointF(*point)):
-            return None
-        handles = self.selection_handles()
-        distance, name = min((math.dist(position, point), name) for name, position in handles.items())
-        return name if distance <= reach else None
-
-    def _transformed(self, item, fn, angle=0.0, scale=(1.0, 1.0)):
-        """Map an item through a point transform; pictures keep their own axes."""
-        if isinstance(item, PlacedImage):
-            cx, cy = fn((item.x + item.width / 2, item.y + item.height / 2))
-            a = math.radians(item.angle)
-            # Scale along the picture's own axes (exact for multiples of 90 degrees).
-            sw = math.hypot(scale[0] * math.cos(a), scale[1] * math.sin(a))
-            sh = math.hypot(scale[0] * math.sin(a), scale[1] * math.cos(a))
-            w, h = item.width * sw, item.height * sh
-            return PlacedImage(item.key, cx - w / 2, cy - h / 2, w, h, item.angle + angle)
-        return item.with_points(fn(p) for p in item.points)
+        return handle_at(self.selection, self._frame(), point, self.zoom)
 
     def _drag_params(self, point):
         """(QTransform, point function, angle, scale) for dragging the grabbed
         handle (or the selection itself) from where it was pressed to point."""
-        rect = self._drag_geometry
-        transform = QTransform()
-        if self._handle is None:
-            dx, dy = point[0] - self._move_from[0], point[1] - self._move_from[1]
-            transform.translate(dx, dy)
-            return transform, lambda p: (p[0] + dx, p[1] + dy), 0.0, (1.0, 1.0)
-        if self._handle == "rotate":
-            cx, cy = rect.center().x(), rect.center().y()
-            start = math.atan2(self._move_from[1] - cy, self._move_from[0] - cx)
-            degrees = math.degrees(math.atan2(point[1] - cy, point[0] - cx) - start)
-            if self._shift:
-                degrees = round(degrees / SNAP_DEGREES) * SNAP_DEGREES
-            a = math.radians(degrees)
-            cos, sin = math.cos(a), math.sin(a)
-            transform.translate(cx, cy)
-            transform.rotate(degrees)
-            transform.translate(-cx, -cy)
-            return transform, (lambda p: (cx + (p[0] - cx) * cos - (p[1] - cy) * sin,
-                                          cy + (p[0] - cx) * sin + (p[1] - cy) * cos)), degrees, (1.0, 1.0)
-        hx, hy = HANDLES[self._handle]
-        scales = []
-        for direction, extent, moved in ((hx, rect.width(), point[0] - self._move_from[0]),
-                                         (hy, rect.height(), point[1] - self._move_from[1])):
-            if not direction or extent < 1e-6:
-                scales.append(1.0)
-            else:
-                scales.append(max(extent + direction * moved, MIN_EXTENT) / extent)
-        sx, sy = scales
-        pictures_only = all(isinstance(item, PlacedImage) for item in self.selection)
-        if hx and hy and (self._shift != pictures_only):
-            # Keep proportions: project the drag onto the frame's diagonal. A flat
-            # line or a dot has no proportion to keep, so follow its own extent.
-            w, h = rect.width(), rect.height()
-            if w > 1e-6 and h > 1e-6:
-                sx = sy = max((sx * w * w + sy * h * h) / (w * w + h * h), MIN_EXTENT / min(w, h))
-            elif w > 1e-6:
-                sy = sx
-            elif h > 1e-6:
-                sx = sy
-        ax = rect.right() if hx < 0 else rect.left()
-        ay = rect.bottom() if hy < 0 else rect.top()
-        transform.translate(ax, ay)
-        transform.scale(sx, sy)
-        transform.translate(-ax, -ay)
-        return transform, lambda p: (ax + (p[0] - ax) * sx, ay + (p[1] - ay) * sy), 0.0, (sx, sy)
+        return drag_params(self._drag_geometry, self._handle, self._move_from, point, self._shift, self.selection)
 
     def _begin_drag(self, point, handle):
         self._handle, self._move_from = handle, point
@@ -759,7 +477,7 @@ class InkCanvas(QWidget):
     def _rebuild_for_preview(self, params):
         transform, fn, angle, scale = params
         self._drag_scaling = scale != (1.0, 1.0)
-        return {id(item): self._transformed(item, fn, angle, scale) for item in self.selection
+        return {id(item): transformed(item, fn, angle, scale) for item in self.selection
                 if isinstance(item, PlacedImage)}
 
     def _paint_pressure_preview(self, painter, stroke, transform):
@@ -790,7 +508,7 @@ class InkCanvas(QWidget):
         transform, fn, angle, scale = self._drag_params(self._drag_point)
         items = []
         for item in self.selection:
-            new = self._transformed(item, fn, angle, scale)
+            new = transformed(item, fn, angle, scale)
             if isinstance(item, Stroke) and (item.pressures is None or scale == (1.0, 1.0)):
                 # Affine maps keep centre-line curves exact; pressure outlines stay
                 # exact only for moves and rotations (scaling would stretch thickness).
@@ -1094,7 +812,7 @@ class InkCanvas(QWidget):
             if self._hits_rendered(stroke, x, y, 3 / self.zoom):
                 return stroke
         for image in reversed(self.note.images):
-            if self._image_contains(image, x, y):
+            if image_contains(image, x, y):
                 return image
         return None
 
@@ -1303,116 +1021,6 @@ class InkCanvas(QWidget):
         self.update(QRectF((rect.x() - self._ox) * self.zoom, (rect.y() - self._oy) * self.zoom,
                            rect.width() * self.zoom, rect.height() * self.zoom).toAlignedRect())
 
-    # Page tiles ---------------------------------------------------------------
-
-    def _origin(self):
-        """Whole-pixel view offset in the zoomed document, so tiles blit exactly."""
-        return round(self._ox * self.zoom), round(self._oy * self.zoom)
-
-    def _tile_rect(self, tx, ty):
-        size = self.TILE / self.zoom
-        return QRectF(tx * size, ty * size, size, size)
-
-    def _tile_painter(self, device, tx, ty):
-        painter = QPainter(device)
-        painter.translate(-tx * self.TILE, -ty * self.TILE)
-        painter.scale(self.zoom, self.zoom)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        return painter
-
-    def _cached_items(self):
-        """Ink and pictures drawn live instead: selected ink (its halo lies under
-        it) and, while dragging, the whole selection."""
-        dragging = self._drag_transform is not None
-        return frozenset(id(item) for item in self.selection if dragging or isinstance(item, Stroke))
-
-    def _render_tile(self, tx, ty, dpr):
-        pixmap = QPixmap(round(self.TILE * dpr), round(self.TILE * dpr))
-        pixmap.setDevicePixelRatio(dpr)
-        pixmap.fill(Qt.GlobalColor.white)
-        painter = self._tile_painter(pixmap, tx, ty)
-        rect = self._tile_rect(tx, ty)
-        if self.paper == "grid":
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-            self._paint_grid(painter, rect)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        excluded = self._tile_excluded
-        self._paint_images(painter, rect, [i for i in self._tile_images if id(i) not in excluded])
-        for stroke in self._tile_strokes:
-            if id(stroke) not in excluded and self._box(stroke).intersects(rect):
-                self._paint_stroke(painter, stroke, self._entry(stroke)[0])
-        painter.end()
-        return pixmap
-
-    def _tiles_over(self, rect):
-        """Keys of cached tiles intersecting a document rectangle."""
-        size = self.TILE / self.zoom
-        pad = 2 / self.zoom  # Antialiased edges.
-        xs = range(math.floor((rect.left() - pad) / size), math.floor((rect.right() + pad) / size) + 1)
-        ys = range(math.floor((rect.top() - pad) / size), math.floor((rect.bottom() + pad) / size) + 1)
-        return [key for key in self._tiles if key[0] in xs and key[1] in ys]
-
-    def _item_bounds(self, item):
-        return self._box(item) if isinstance(item, Stroke) else self._item_rect(item)
-
-    def _sync_tiles(self, dpr):
-        """Bring cached tiles up to date with the note, by identity of its items.
-
-        Appended ink is drawn onto existing tiles; any other change drops only
-        the tiles under the items that came, went or changed live/cached side.
-        """
-        key = (self.zoom, self.paper, dpr, id(self.note), id(self.image_store))
-        strokes, images = tuple(self.note.strokes), tuple(self.note.images)
-        excluded = self._cached_items()
-        old_strokes, old_images = self._tile_strokes, self._tile_images
-        same = lambda a, b: len(a) == len(b) and all(x is y for x, y in zip(a, b))
-        if key != self._tile_key:
-            self._tiles.clear()
-        elif same(strokes, old_strokes) and same(images, old_images) and excluded == self._tile_excluded:
-            return
-        elif (excluded == self._tile_excluded and same(images, old_images)
-              and same(strokes[:len(old_strokes)], old_strokes)):
-            added = [s for s in strokes[len(old_strokes):] if id(s) not in excluded]
-            for stroke in added:
-                path, bounds = self._entry(stroke)
-                for tx, ty in self._tiles_over(bounds.adjusted(-5, -5, 5, 5)):
-                    painter = self._tile_painter(self._tiles[tx, ty], tx, ty)
-                    self._paint_stroke(painter, stroke, path)
-                    painter.end()
-        else:
-            old = {id(item): item for item in (*old_strokes, *old_images)}
-            new = {id(item): item for item in (*strokes, *images)}
-            changed = (old.keys() ^ new.keys()) | (excluded ^ self._tile_excluded)
-            if not changed:
-                self._tiles.clear()  # Same items, new order.
-            for identity in changed:
-                item = new.get(identity, old.get(identity))
-                if item is not None:
-                    for tile in self._tiles_over(self._item_bounds(item)):
-                        del self._tiles[tile]
-        self._tile_key, self._tile_strokes, self._tile_images = key, strokes, images
-        self._tile_excluded = excluded
-
-    def _paint_tiles(self, painter, area):
-        """Blit (rendering when missing) the tiles under a widget rectangle."""
-        dpr = self.devicePixelRatioF()
-        self._sync_tiles(dpr)
-        bx, by = self._origin()
-        size = self.TILE
-        xs = range((area.left() + bx) // size, (area.right() + bx) // size + 1)
-        ys = range((area.top() + by) // size, (area.bottom() + by) // size + 1)
-        for ty in ys:
-            for tx in xs:
-                tile = self._tiles.get((tx, ty))
-                if tile is None:
-                    tile = self._tiles[tx, ty] = self._render_tile(tx, ty, dpr)
-                painter.drawPixmap(tx * size - bx, ty * size - by, tile)
-        if len(self._tiles) > self.MAX_TILES:
-            cx, cy = (bx + self.width() / 2) / size, (by + self.height() / 2) / size
-            far = sorted(self._tiles, key=lambda k: (k[0] + .5 - cx) ** 2 + (k[1] + .5 - cy) ** 2)
-            for tile in far[self.MAX_TILES:]:
-                del self._tiles[tile]
-
     def _paint_grid(self, painter, visible):
         pen = QPen(QColor(GRID_COLOR))
         pen.setCosmetic(True)
@@ -1435,8 +1043,8 @@ class InkCanvas(QWidget):
             self._cache = {key: value for key, value in self._cache.items() if key in live}
             self._centerlines = {key: value for key, value in self._centerlines.items() if key in live}
             self._boxes = {key: value for key, value in self._boxes.items() if key in live}
-        self._paint_tiles(painter, area)
-        bx, by = self._origin()
+        self._tiles.paint(painter, area)
+        bx, by = self._tiles.origin()
         painter.translate(-bx, -by)
         painter.scale(self.zoom, self.zoom)
         exposed = QRectF((area.x() + bx) / self.zoom, (area.y() + by) / self.zoom,

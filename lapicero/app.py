@@ -3,10 +3,9 @@
 import html
 import json
 from pathlib import Path
-from uuid import uuid4
 
-from PySide6.QtCore import QDateTime, QEvent, QPoint, QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import QAction, QColor, QKeySequence, QPainter, QPainterPath, QRegion
+from PySide6.QtCore import QEvent, QPoint, QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import QAction, QKeySequence, QPainterPath, QRegion
 from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QFrame,
                                QGraphicsOpacityEffect, QGridLayout, QHBoxLayout,
                                QApplication, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu,
@@ -16,16 +15,18 @@ from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QFrame,
 from . import i18n, icons, theme
 from . import shortcuts as keymap
 from .ai_ops import AiOperations
-from .ask import (ASK_EFFORTS, ASK_MODELS, MCP_CONFIG_FILE, AskPanel, AskPrompt, ClaudeAsk,
-                  build_message, build_prompt, build_text_prompt, mcp_config)
+from .ask import ASK_EFFORTS, ASK_MODELS, AskPanel, AskPrompt
+from .ask_controller import AskController
 from .bridge import BridgeServer
 from .home import HomePage, IconPicker
-from .chats import CHATS_DIR, ChatStore, chat_title, new_chat as new_chat_record
+from .chats import CHATS_DIR
 from .i18n import tr
 from .library import Library
 from .model import Note, NoteFormatError
 from .paths import bridge_info_path, default_library_path
 from .qt_canvas import CanvasView, InkCanvas
+from .toolbar import (DEFAULT_TOOLBAR, PEN_PRESETS, TOOLBAR_GROUPS, TOOLBAR_ITEMS, TOOLBAR_SIZES,
+                      FloatingToolbar, PenPreset, clean_toolbar_items, saved_toolbar_items)
 from .widgets import SegmentedControl, SettingsDialog, link_choices
 
 
@@ -33,114 +34,17 @@ PALETTE = (("Black", "#202020"), ("Blue", "#205bb5"), ("Red", "#b73535"),
            ("Green", "#237346"), ("Purple", "#743f9e"), ("Orange", "#e07b00"),
            ("Yellow", "#ffe600"), ("Pink", "#e8559b"), ("Cyan", "#1aa3c9"),
            ("Gray", "#7a7a7a"))
-HIGHLIGHTER_ALPHA = "80"
-# Pen presets in toolbar order; clicking the active pen opens its color/width panel.
-PEN_PRESETS = (("Black pen", "#202020", 3, False), ("Blue pen", "#205bb5", 3, False),
-               ("Red pen", "#b73535", 3, False), ("Green pen", "#237346", 3, False),
-               ("Yellow highlighter", "#ffe600", 16, True),
-               ("Pink highlighter", "#e8559b", 16, True))
 SHAPE_NAMES = {"line": "Line", "arrow": "Arrow", "rectangle": "Rectangle",
                "ellipse": "Ellipse", "triangle": "Triangle"}
 DIAGRAM_NAMES = {"axes_xy": "XY axes", "axes_xyz": "XYZ axes (3D)", "integral": "Integral"}
 MAX_WIDTH = 40
-TOOLBAR_SIZES = {"small": 26, "medium": 34, "large": 44}  # Icon pixels, in cycle order.
 DRAWING_OPACITY = .25  # Toolbar fades while the pen is down, so ink below stays visible.
 UI_SETTINGS = "ui.json"  # Window preferences beside the library file.
 # Save once the pen has rested this long: writing a whole library after every
 # stroke froze the app between letters. Close and Ctrl+S still save at once.
 AUTOSAVE_DELAY_MS = 1200
-# Every item the toolbar can show: (id, label, group). Separators fall between groups.
-TOOLBAR_ITEMS = (("sidebar", "Show/hide sidebar", "view"),
-                 ("undo", "Undo", "history"), ("redo", "Redo", "history"),
-                 ("lasso", "Lasso select", "tools"), ("hand", "Hand select", "tools"),
-                 ("eraser", "Eraser", "tools"),
-                 *((name.lower().replace(" ", "_"), name, "tools") for name, *_ in PEN_PRESETS),
-                 ("shapes", "Shapes", "tools"), ("engineering", "Engineering elements", "insert"),
-                 ("ask", "Ask Claude", "ai"),
-                 ("new_page", "New page", "extras"), ("paste", "Paste", "extras"),
-                 ("settings", "Settings", "extras"))
-TOOLBAR_GROUPS = {item: group for item, _, group in TOOLBAR_ITEMS}
-# Items added after toolbars could be saved, with the item they first appear after.
-# A saved toolbar that never knew one gets it beside that item, if that item is shown.
-ADDED_TOOLBAR_ITEMS = (("hand", "lasso"),)
-DEFAULT_TOOLBAR = tuple(item for item, _, group in TOOLBAR_ITEMS if group != "extras")
 # Ends the toolbar's shortcut list: mouse gestures, which are not configurable.
 POINTER_HINTS = "wheel scroll · Shift+wheel sideways · Ctrl+wheel zoom"
-
-
-class FloatingToolbar(QFrame):
-    """Floating card of tools over the page, with its own soft shadow.
-
-    The card and shadow are painted here rather than with a QGraphicsEffect, so the
-    toolbar keeps its single effect slot for fading while the pen is down.
-    """
-
-    SHADOW = (8, 2, 8, 12)  # Left, top, right and bottom room for the shadow.
-    RADIUS = 14
-
-    def __init__(self, parent, name="floatingToolbar"):
-        super().__init__(parent)
-        self.setObjectName(name)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self._layout = QHBoxLayout(self)
-        left, top, right, bottom = self.SHADOW
-        self._layout.setContentsMargins(left + 5, top + 5, right + 5, bottom + 5)
-        self._layout.setSpacing(2)
-        self._separators = []
-
-    def card(self):
-        left, top, right, bottom = self.SHADOW
-        return QRectF(self.rect()).adjusted(left + .5, top + .5, -right - .5, -bottom - .5)
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        card = self.card()
-        painter.setPen(Qt.PenStyle.NoPen)
-        # A soft, slightly lowered shadow: stacked translucent rounded rects.
-        for spread, alpha in ((7, 5), (5, 7), (3, 10), (1.5, 14)):
-            painter.setBrush(QColor(28, 28, 30, alpha))
-            painter.drawRoundedRect(card.adjusted(-spread, -spread + 3, spread, spread + 3),
-                                    self.RADIUS + spread, self.RADIUS + spread)
-        painter.setBrush(QColor(theme.SURFACE))
-        painter.setPen(QColor(theme.BORDER))
-        painter.drawRoundedRect(card, self.RADIUS, self.RADIUS)
-
-    def addWidget(self, widget):
-        self._layout.addWidget(widget)
-
-    def widgets(self):
-        """Widgets in the strip, left to right, separators excluded."""
-        items = (self._layout.itemAt(i).widget() for i in range(self._layout.count()))
-        return [widget for widget in items if widget is not None and widget not in self._separators]
-
-    def set_widgets(self, entries):
-        """Lay out entries left to right; None draws a separator."""
-        while self._layout.count():
-            self._layout.takeAt(0)
-        for line in self._separators:
-            line.deleteLater()
-        self._separators = []
-        for widget in entries:
-            if widget is None:
-                line = QFrame(self)
-                line.setObjectName("separator")
-                line.setFixedSize(1, 20)
-                self._separators.append(line)
-                self._layout.addSpacing(5)
-                self._layout.addWidget(line, 0, Qt.AlignmentFlag.AlignVCenter)
-                self._layout.addSpacing(5)
-            else:
-                self._layout.addWidget(widget)
-
-
-class PenPreset:
-    def __init__(self, name, color, width, highlighter):
-        self.name, self.color, self.width, self.highlighter = name, color, width, highlighter
-
-    @property
-    def ink(self):
-        return self.color + (HIGHLIGHTER_ALPHA if self.highlighter else "")
 
 
 class LapiceroWindow(QMainWindow):
@@ -218,6 +122,8 @@ class LapiceroWindow(QMainWindow):
         self.placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
         page.addWidget(self.placeholder, 1)
         row.addWidget(self.page_frame, 1)
+        # Runs questions and saved chats; the panel and prompt below are its widgets.
+        self.ask_controller = AskController(self, self.library.path.parent / CHATS_DIR if self.library.path else None)
         self.ask_panel = AskPanel()
         self.ask_panel.hide()
         self.ask_panel.follow_up.connect(self.ask_text)
@@ -227,14 +133,8 @@ class LapiceroWindow(QMainWindow):
         self.ask_prompt = AskPrompt(root)
         self.ask_prompt.submitted.connect(self._prompt_submitted)
         self.ask_prompt.cancelled.connect(self._close_ask_prompt)
-        self._prompt_region = None
         self.canvas.view_changed.connect(self._place_ask_prompt)
         self.ai = AiOperations(self)
-        self._asks = {}  # ask id -> running ClaudeAsk
-        self._ask_records = {}  # ask id -> chat it was asked in, until it is answered
-        self._session_id = None  # Claude Code session of the current conversation, once known
-        self._chat_record = None  # Saved chat shown in the panel; created by its first question
-        self.chat_store = ChatStore(self.library.path.parent / CHATS_DIR if self.library.path else None)
         self.canvas.region_requested.connect(self.ask_about)
         self._page_id = None
         self.toolbar_size = self._load_ui_settings().get("toolbar_size", "medium")
@@ -547,36 +447,11 @@ class LapiceroWindow(QMainWindow):
         assert list(self.toolbar_buttons) == [item for item, _, _ in TOOLBAR_ITEMS]
         self._pen_panel()
         self._use_preset(self.presets[0])
-        self.set_toolbar_items(self._saved_toolbar_items(self._load_ui_settings()), save=False)
-
-    @staticmethod
-    def _saved_toolbar_items(data):
-        items = data.get("toolbar_items", list(DEFAULT_TOOLBAR))
-        if not isinstance(items, list):
-            return items
-        known = data.get("toolbar_known")
-        if not isinstance(known, list):  # Saved before this list existed.
-            known = [item for item in TOOLBAR_GROUPS if item not in dict(ADDED_TOOLBAR_ITEMS)]
-        items = list(items)
-        for item, neighbor in ADDED_TOOLBAR_ITEMS:
-            if item not in known and item not in items and neighbor in items:
-                items.insert(items.index(neighbor) + 1, item)
-        return items
-
-    @staticmethod
-    def _clean_toolbar_items(items):
-        """Known ids, each once, in the given order; anything unusable means the defaults."""
-        if not isinstance(items, list):
-            return list(DEFAULT_TOOLBAR)
-        clean = []
-        for item in items:
-            if isinstance(item, str) and item in TOOLBAR_GROUPS and item not in clean:
-                clean.append(item)
-        return clean
+        self.set_toolbar_items(saved_toolbar_items(self._load_ui_settings()), save=False)
 
     def set_toolbar_items(self, items, save=True):
         """Show these toolbar items in this order, and hide the rest."""
-        self.toolbar_items = self._clean_toolbar_items(items)
+        self.toolbar_items = clean_toolbar_items(items)
         entries, group = [], None
         for item in self.toolbar_items:
             if group is not None and TOOLBAR_GROUPS[item] != group:
@@ -1280,7 +1155,7 @@ class LapiceroWindow(QMainWindow):
         return True
 
     def stop_bridge(self):
-        for ask in list(self._asks.values()):
+        for ask in list(self.ask_controller.asks.values()):
             ask.cancel()
         if self.bridge is not None:
             self.bridge.stop()
@@ -1288,177 +1163,48 @@ class LapiceroWindow(QMainWindow):
 
     def ask_about(self, region, question=None):
         """Ask Claude about a document region of the open page; returns the ask id or None."""
-        if self._page_id is None:
-            return None
-        if question is None:
-            # Typed in a box beside the region, which stays marked; Enter sends it here again.
-            self._open_ask_prompt(region)
-            return None
-        question = question.strip()
-        if not question:
-            return None
-        page = self.library.page(self._page_id)
-        ask_id = self.ai.create_ask(page, region, question)
-        ask = self.ai.asks[ask_id]
-        self.ask_panel.add_question(ask_id, page.name, question, ask["png"])
-        message = build_message(build_prompt(ask_id, page.name, question, ask["region"]), ask["png"])
-        self._run_ask(ask_id, message)
-        return ask_id
+        return self.ask_controller.ask_about(region, question)
 
     def _ask_mode(self):
-        """Ask tool: mark an area on the page, or type in the chat panel it opens."""
-        self.canvas.set_mode("ask")
-        self.ask_panel.show()
+        self.ask_controller.ask_mode()
 
     def ask_text(self, question):
         """Ask Claude without a marked area, continuing the current conversation; returns the ask id."""
-        question = question.strip()
-        if not question:
-            return None
-        page = self.library.page(self._page_id) if self._page_id is not None else None
-        page_name = page.name if page is not None else None
-        ask_id = uuid4().hex[:12]
-        self.ask_panel.add_question(ask_id, page_name, question)
-        self._run_ask(ask_id, build_message(build_text_prompt(page_name, question)))
-        return ask_id
+        return self.ask_controller.ask_text(question)
 
     def new_chat(self):
-        """Show an empty conversation; the next question starts a new chat.
-
-        Questions still being answered keep running; their answers land in their own chat.
-        """
-        self._save_chat()
-        self._chat_record = None
-        self._session_id = None
-        self.ask_panel.clear()
-        self.ask_panel.open_chat()
+        self.ask_controller.new_chat()
 
     def history_menu(self):
-        """Menu of the chats started on the open page, newest first; picking one reopens it."""
-        menu = QMenu(self)
-        chats = self.chat_store.for_page(self._page_id)
-        if not chats:
-            empty = menu.addAction(tr("No chats on this page yet"))
-            empty.setEnabled(False)
-        for chat in chats:
-            when = QDateTime.fromSecsSinceEpoch(int(chat.get("updated", 0))).toString("dd/MM/yyyy HH:mm")
-            action = menu.addAction(f"{chat_title(chat)}  ·  {when}")
-            action.setCheckable(True)
-            action.setChecked(self._chat_record is not None and chat["id"] == self._chat_record["id"])
-            action.triggered.connect(lambda _checked=False, chat_id=chat["id"]: self.open_chat(chat_id))
-        return menu
+        return self.ask_controller.history_menu()
 
     def _show_history(self):
-        button = self.ask_panel.history_button
-        self.history_menu().popup(button.mapToGlobal(QPoint(0, button.height())))
+        self.ask_controller.show_history()
 
     def open_chat(self, chat_id):
-        """Show a saved chat; the next question continues its Claude Code session."""
-        chat = self.chat_store.chats.get(chat_id)
-        if chat is None or (self._chat_record is not None and chat_id == self._chat_record["id"]):
-            return
-        self._save_chat()
-        self._chat_record = chat
-        self._session_id = chat.get("session_id")
-        self.ask_panel.load(chat["entries"], running=set(self._asks))
+        self.ask_controller.open_chat(chat_id)
 
-    def _save_chat(self):
-        """Write the panel's conversation to the current chat's file."""
-        if self._chat_record is None or not self.ask_panel.entries:
-            return
-        self._chat_record["entries"] = self.ask_panel.saved_entries()
-        self._chat_record["session_id"] = self._session_id
-        self._store_chat(self._chat_record)
+    @property
+    def chat_store(self):
+        return self.ask_controller.chat_store
 
-    def _store_chat(self, chat):
-        try:
-            self.chat_store.save(chat)
-        except OSError as exc:
-            self._set_status(tr("Chat not saved"), tr("Could not save the chat: {error}", error=exc), theme.ERROR)
-
-    def _set_answer(self, ask_id, text, is_error=False, session_id=""):
-        """Put an answer in its chat: the panel when that chat is shown, else its saved file."""
-        chat = self._ask_records.pop(ask_id, self._chat_record)
-        if chat is not None and chat is not self._chat_record:
-            for entry in chat["entries"]:
-                if entry.get("ask_id") == ask_id:
-                    entry["answer"], entry["error"] = text, is_error
-            if session_id:
-                chat["session_id"] = session_id
-            self._store_chat(chat)
-            return
-        if session_id:
-            self._session_id = session_id  # The next question continues from this answer.
-        self.ask_panel.set_answer(ask_id, text, is_error)
-        self._save_chat()
-
-    def _run_ask(self, ask_id, message):
-        """Start Claude Code for a question already shown in the panel, resuming the conversation."""
-        if self._chat_record is None:
-            self._chat_record = new_chat_record(self._page_id)
-        self._ask_records[ask_id] = self._chat_record
-        self._save_chat()
-        if not self.start_bridge():
-            self._set_answer(ask_id, tr("The AI bridge is not running: {error}", error=self.bridge_error), True)
-            return
-        config_path = self.bridge.info_path.parent / MCP_CONFIG_FILE
-        try:
-            config_path.write_text(json.dumps(mcp_config(self.bridge.info_path)), encoding="utf-8")
-        except OSError as exc:
-            self._set_answer(ask_id, tr("Could not write {path}: {error}", path=config_path, error=exc), True)
-            return
-        run = ClaudeAsk(ask_id, message, config_path, config_path.parent, program=self.claude_program,
-                        model=self.ask_model_combo.currentData(), effort=self.ask_effort_combo.currentData(),
-                        resume=self._session_id, parent=self)
-        run.finished.connect(self._answered)
-        self._asks[ask_id] = run
-        run.start()
-
-    def _open_ask_prompt(self, region):
-        self._prompt_region = QRectF(region)
-        self.canvas.set_pending_region(region)
-        self.ask_prompt.open()
-        self._place_ask_prompt()
+    @property
+    def _chat_record(self):
+        return self.ask_controller.chat_record
 
     def _close_ask_prompt(self):
-        self._prompt_region = None
-        self.canvas.set_pending_region(None)
-        self.ask_prompt.hide()
+        self.ask_controller.close_prompt()
 
     def _prompt_submitted(self, question):
-        region = self._prompt_region
-        self._close_ask_prompt()
-        if region is not None:
-            self.ask_about(region, question)
+        self.ask_controller.prompt_submitted(question)
 
     def _place_ask_prompt(self):
-        """Beside the region (right, else left, else below), kept inside the page."""
-        if self._prompt_region is None or not self.ask_prompt.isVisible():
-            return
-        prompt, gap, pad = self.ask_prompt, 14, 8
-        prompt.adjustSize()
-        origin = self.canvas.mapTo(self.workspace, QPoint(0, 0))
-        rect = self.canvas.to_widget(self._prompt_region).translated(origin.x(), origin.y())
-        left_edge, right_edge = origin.x() + pad, origin.x() + self.canvas.width() - pad
-        top_edge = max(origin.y() + pad, self.toolbar.geometry().bottom() + pad)
-        bottom_edge = origin.y() + self.canvas.height() - pad
-        x, y = rect.right() + gap, rect.top()
-        if x + prompt.width() > right_edge:
-            x = rect.left() - gap - prompt.width()
-            if x < left_edge:
-                x, y = rect.left(), rect.bottom() + gap
-        x = max(left_edge, min(x, right_edge - prompt.width()))
-        y = max(top_edge, min(y, bottom_edge - prompt.height()))
-        prompt.move(round(x), round(y))
-        prompt.raise_()
+        self.ask_controller.place_prompt()
 
     claude_program = None  # Tests point this at a fake Claude Code executable.
 
     def _answered(self, ask_id, text, is_error, session_id=""):
-        run = self._asks.pop(ask_id, None)
-        if run is not None:
-            run.deleteLater()
-        self._set_answer(ask_id, text, is_error, session_id)
+        self.ask_controller.answered(ask_id, text, is_error, session_id)
 
     def closeEvent(self, event):
         # Stop the bridge first, then run AI writes already queued, so the save below keeps them.
