@@ -268,6 +268,14 @@ class Library:
         section.pages.append(page)
         return page
 
+    def delete_page(self, identifier):
+        """Remove one page; return it."""
+        for section in self.all_sections():
+            for index, page in enumerate(section.pages):
+                if page.id == identifier:
+                    return section.pages.pop(index)
+        raise KeyError(identifier)
+
     def rename_subject(self, identifier, name):
         self.subject(identifier).name = _name(name)
 

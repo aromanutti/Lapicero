@@ -322,6 +322,12 @@ class LapiceroWindow(QMainWindow):
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._tree_menu)
         self.tree.currentItemChanged.connect(self._selection_changed)
+        # Delete removes the selected page, section or subject (after asking) while the tree has focus.
+        delete_key = QAction(self.tree)
+        delete_key.setShortcut(QKeySequence(QKeySequence.StandardKey.Delete))
+        delete_key.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+        delete_key.triggered.connect(lambda checked=False: self.delete_selected())
+        self.tree.addAction(delete_key)
         sidebar.addWidget(self.tree, 1)
 
         footer = QFrame()
@@ -997,9 +1003,9 @@ class LapiceroWindow(QMainWindow):
         self.new_section_action.setEnabled(bool(selected))
         self.new_section_action.setText(tr("New subsection" if in_section else "New section"))
         self.new_page_action.setEnabled(in_section)
-        self.delete_section_action.setEnabled(bool(selected) and selected[0] in ("subject", "section"))
-        self.delete_section_action.setText(
-            tr("Delete subject…" if selected and selected[0] == "subject" else "Delete section…"))
+        self.delete_section_action.setEnabled(bool(selected))
+        self.delete_section_action.setText(tr({"subject": "Delete subject…", "page": "Delete page…"}.get(
+            selected[0] if selected else "", "Delete section…")))
         self.import_action.setEnabled(in_section)
         self.import_button.setEnabled(in_section)
         self.rename_action.setEnabled(bool(selected))
@@ -1102,8 +1108,26 @@ class LapiceroWindow(QMainWindow):
         selected = self._selected()
         if selected and selected[0] == "subject":
             self.delete_subject()
+        elif selected and selected[0] == "page":
+            self.delete_page()
         else:
             self.delete_section()
+
+    def delete_page(self):
+        selected = self._selected()
+        if not selected or selected[0] != "page":
+            return
+        page = self.library.page(selected[1])
+        choice = QMessageBox.question(
+            self, tr("Delete page"),
+            tr("Delete the page \"{name}\"? This cannot be undone.", name=page.name),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        if choice != QMessageBox.StandardButton.Yes:
+            return
+        section = self.tree.currentItem().parent().data(0, Qt.ItemDataRole.UserRole)
+        self.library.delete_page(page.id)
+        self._refresh(section)
+        self.save()
 
     def delete_subject(self, subject_id=None):
         """Delete the given subject, or the one selected in the tree."""

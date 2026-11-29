@@ -397,3 +397,14 @@ def test_delete_subject_removes_it_with_everything_inside():
         library.section(section.id)
     with pytest.raises(KeyError):
         library.delete_subject(subject.id)
+
+
+def test_delete_page_removes_only_that_page():
+    library, subject, section, page = make_page()
+    keep = library.create_page(section.id, "Keep")
+    assert library.delete_page(page.id) is page
+    assert section.pages == [keep]
+    with pytest.raises(KeyError):
+        library.page(page.id)
+    with pytest.raises(KeyError):
+        library.delete_page(page.id)

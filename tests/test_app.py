@@ -701,7 +701,7 @@ def test_new_section_on_a_section_creates_a_nested_subsection(window, monkeypatc
 
 def test_delete_section_asks_first_and_closes_its_open_page(window, monkeypatch):
     subject, section, page = populate(window, monkeypatch)
-    assert not window.delete_section_action.isEnabled()  # A page is selected.
+    assert window.delete_section_action.text() == "Delete page…"  # A page is selected.
     window.tree.setCurrentItem(window.tree.topLevelItem(0).child(0))
     assert window.delete_section_action.isEnabled()
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.No)
@@ -1095,3 +1095,27 @@ def test_new_section_shortcut_adds_a_section_to_the_open_subject(window, monkeyp
     assert window.shortcut_keys["new_section"] == "Ctrl+Shift+N"
     window.shortcut_actions["new_section"].trigger()
     assert [section.name for section in window.library.subjects[0].sections] == ["Vectors"]
+
+
+def test_delete_page_asks_first_closes_it_and_selects_its_section(window, monkeypatch, qt):
+    subject, section, page = populate(window, monkeypatch)
+    names(monkeypatch, "Keep")
+    window.new_page()
+    keep = section.pages[1]
+    window.tree.setCurrentItem(window.tree.topLevelItem(0).child(0).child(0))
+    assert window._page_id == page.id
+    assert window.delete_section_action.isEnabled() and window.delete_section_action.text() == "Delete page…"
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.No)
+    window.delete_section_action.trigger()
+    assert section.pages == [page, keep]
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    window.delete_section_action.trigger()
+    assert section.pages == [keep]
+    assert window._page_id is None and window._selected() == ("section", section.id)
+    assert [p.name for p in Library.load(window.library.path).subjects[0].sections[0].pages] == ["Keep"]
+    # The Delete key in the tree removes the selected page too.
+    window.tree.setCurrentItem(window.tree.topLevelItem(0).child(0).child(0))
+    window.tree.setFocus()
+    qt.processEvents()
+    QTest.keyClick(window.tree, Qt.Key.Key_Delete)
+    assert section.pages == []
