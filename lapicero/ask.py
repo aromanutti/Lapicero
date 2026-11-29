@@ -47,6 +47,25 @@ def build_prompt(ask_id, page_name, question, region):
             "rectangle without covering existing ink.")
 
 
+REVIEW_COLOR = "#d32f2f"
+REVIEW_QUESTION = "Check my work"
+
+
+def build_review_prompt(ask_id, page_name, region, context=""):
+    """Ask Claude to check a handwritten solution and mark its first wrong step in red on the page."""
+    x, y, w, h = (region[k] for k in ("x", "y", "width", "height"))
+    note = f"\nThe user adds: {context}\n" if context else ""
+    return (f"{REVIEW_QUESTION} — request from Lapicero (ask_id: {ask_id}, page: {page_name!r}).\n{note}\n"
+            f"The attached image is a handwritten solution in the document rectangle x={x:g}, y={y:g}, "
+            f"width={w:g}, height={h:g}; image pixels map linearly onto that rectangle. Check it step by step "
+            "and find the first incorrect step. If there is one: circle that step with draw_shape "
+            f"(kind \"ellipse\", color \"{REVIEW_COLOR}\", width 3), slightly larger than the step, then "
+            f"write_text a short note in {REVIEW_COLOR} (size 20, max_width 260) beside it, outside the "
+            "rectangle when there is room, never over existing ink. Mark only that one step. In your answer, "
+            "say which step is wrong, why, and how to fix it, without solving the rest unless asked. If the "
+            "whole solution is correct, write nothing on the page and say so.")
+
+
 def build_text_prompt(page_name, question):
     """A question typed in the panel, with no marked area."""
     where = f"the open page is {page_name!r}" if page_name else "no page is open"
@@ -188,6 +207,7 @@ class AskPrompt(QFrame):
     """Floating box beside an Ask region: type a question, Enter sends, Esc cancels."""
 
     submitted = Signal(str)
+    review_requested = Signal(str)  # Optional typed context; empty when the box is blank.
     cancelled = Signal()
     WIDTH = 340
 
@@ -218,11 +238,19 @@ class AskPrompt(QFrame):
         hint = QLabel(tr("Enter to send · Esc to cancel"))
         hint.setObjectName("hint")
         footer.addWidget(hint, 1)
+        layout.addLayout(footer)
+        buttons = QHBoxLayout()  # Own row, so long translated labels never squeeze the hint.
+        self.review_button = QPushButton(tr("Check my work"))
+        self.review_button.setObjectName("reviewButton")
+        self.review_button.setToolTip(tr("Claude circles the first wrong step in red and explains it"))
+        self.review_button.clicked.connect(self.review)
+        buttons.addWidget(self.review_button)
+        buttons.addStretch(1)
         self.send_button = QPushButton(tr("Send"))
         self.send_button.setObjectName("sendButton")
         self.send_button.clicked.connect(self.submit)
-        footer.addWidget(self.send_button)
-        layout.addLayout(footer)
+        buttons.addWidget(self.send_button)
+        layout.addLayout(buttons)
         self.hide()
 
     def open(self):
@@ -236,6 +264,10 @@ class AskPrompt(QFrame):
         if text:
             self.hide()
             self.submitted.emit(text)
+
+    def review(self):
+        self.hide()
+        self.review_requested.emit(self.input.toPlainText().strip())
 
     def cancel(self):
         if self.isVisible():

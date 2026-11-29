@@ -132,6 +132,7 @@ class LapiceroWindow(QMainWindow):
         row.addWidget(self.ask_panel)
         self.ask_prompt = AskPrompt(root)
         self.ask_prompt.submitted.connect(self._prompt_submitted)
+        self.ask_prompt.review_requested.connect(self.ask_controller.review_submitted)
         self.ask_prompt.cancelled.connect(self._close_ask_prompt)
         self.canvas.view_changed.connect(self._place_ask_prompt)
         self.ai = AiOperations(self)
@@ -1161,9 +1162,11 @@ class LapiceroWindow(QMainWindow):
             self.bridge.stop()
             self.bridge = None
 
-    def ask_about(self, region, question=None):
-        """Ask Claude about a document region of the open page; returns the ask id or None."""
-        return self.ask_controller.ask_about(region, question)
+    def ask_about(self, region, question=None, review=False):
+        """Ask Claude about a document region of the open page; returns the ask id or None.
+
+        review=True checks a handwritten solution instead: question is optional context."""
+        return self.ask_controller.ask_about(region, question, review)
 
     def _ask_mode(self):
         self.ask_controller.ask_mode()

@@ -7,7 +7,8 @@ from PySide6.QtCore import QDateTime, QPoint, QRectF
 from PySide6.QtWidgets import QMenu
 
 from . import theme
-from .ask import MCP_CONFIG_FILE, ClaudeAsk, build_message, build_prompt, build_text_prompt, mcp_config
+from .ask import (MCP_CONFIG_FILE, REVIEW_QUESTION, ClaudeAsk, build_message, build_prompt, build_review_prompt,
+                  build_text_prompt, mcp_config)
 from .chats import ChatStore, chat_title, new_chat as new_chat_record
 from .i18n import tr
 
@@ -24,11 +25,13 @@ class AskController:
         self.chat_store = ChatStore(chats_dir)
         self._prompt_region = None
 
-    def ask_about(self, region, question=None):
+    def ask_about(self, region, question=None, review=False):
         """Ask Claude about a document region of the open page; returns the ask id or None."""
         window = self.window
         if window._page_id is None:
             return None
+        if review:
+            return self._review(region, (question or "").strip())
         if question is None:
             # Typed in a box beside the region, which stays marked; Enter sends it here again.
             self.open_prompt(region)
@@ -43,6 +46,24 @@ class AskController:
         message = build_message(build_prompt(ask_id, page.name, question, ask["region"]), ask["png"])
         self._run_ask(ask_id, message)
         return ask_id
+
+    def _review(self, region, context):
+        """Check a handwritten solution: Claude circles the first wrong step in red and explains it."""
+        window = self.window
+        page = window.library.page(window._page_id)
+        shown = tr(REVIEW_QUESTION) + (f": {context}" if context else "")
+        ask_id = window.ai.create_ask(page, region, shown)
+        ask = window.ai.asks[ask_id]
+        window.ask_panel.add_question(ask_id, page.name, shown, ask["png"])
+        prompt = build_review_prompt(ask_id, page.name, ask["region"], context)
+        self._run_ask(ask_id, build_message(prompt, ask["png"]))
+        return ask_id
+
+    def review_submitted(self, context):
+        region = self._prompt_region
+        self.close_prompt()
+        if region is not None:
+            self.window.ask_about(region, context, review=True)
 
     def ask_mode(self):
         """Ask tool: mark an area on the page, or type in the chat panel it opens."""
