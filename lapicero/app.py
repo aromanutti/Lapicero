@@ -19,7 +19,7 @@ from .ai_ops import AiOperations
 from .ask import (ASK_EFFORTS, ASK_MODELS, MCP_CONFIG_FILE, AskPanel, AskPrompt, ClaudeAsk,
                   build_message, build_prompt, build_text_prompt, mcp_config)
 from .bridge import BridgeServer
-from .home import HomePage
+from .home import HomePage, IconPicker
 from .chats import CHATS_DIR, ChatStore, chat_title, new_chat as new_chat_record
 from .i18n import tr
 from .library import Library
@@ -179,6 +179,7 @@ class LapiceroWindow(QMainWindow):
         self.home.create_requested.connect(self.new_subject)
         self.home.rename_requested.connect(self.rename_subject)
         self.home.delete_requested.connect(self.delete_subject)
+        self.home.icon_requested.connect(self.choose_subject_icon)
         self.stack.addWidget(self.home)
         root = self.workspace = QWidget()
         root.setObjectName("root")
@@ -351,6 +352,9 @@ class LapiceroWindow(QMainWindow):
         menu.addActions([self.new_subject_action, self.new_section_action, self.new_page_action])
         menu.addSeparator()
         menu.addActions([self.rename_action, self.delete_section_action])
+        selected = self._selected()
+        if selected and selected[0] == "subject":
+            menu.addAction(tr("Change icon…"), lambda: self.choose_subject_icon(selected[1]))
         menu.addSeparator()
         menu.addAction(self.import_action)
         menu.exec(self.tree.viewport().mapToGlobal(position))
@@ -957,6 +961,7 @@ class LapiceroWindow(QMainWindow):
             if subject.id != self.subject_id:
                 continue
             parent = QTreeWidgetItem(self.tree, [subject.name])
+            parent.setIcon(0, icons.subject_icon(subject.icon, subject.icon_color))
             self._row_button(parent, "subject")
             parent.setData(0, Qt.ItemDataRole.UserRole, ("subject", subject.id))
             if current == ("subject", subject.id):
@@ -1176,6 +1181,23 @@ class LapiceroWindow(QMainWindow):
             page = self.library.create_page(section_id, name)
             self._refresh(("page", page.id))
             self.save()
+
+    def choose_subject_icon(self, subject_id):
+        """Open the icon picker for a subject and apply what is chosen."""
+        if self._subject_holding(("subject", subject_id)) is None:
+            return
+        subject = self.library.subject(subject_id)
+        picker = IconPicker(subject.icon, subject.icon_color, self)
+        if picker.exec() == IconPicker.DialogCode.Accepted:
+            self.set_subject_icon(subject_id, *picker.result_icon())
+
+    def set_subject_icon(self, subject_id, icon, color=""):
+        self.library.set_subject_icon(subject_id, icon, color)
+        if self.subject_id == subject_id:
+            self._refresh()
+        else:
+            self.home.set_subjects(self.library.subjects)
+        self.save()
 
     def rename_subject(self, subject_id):
         if self._subject_holding(("subject", subject_id)) is None:

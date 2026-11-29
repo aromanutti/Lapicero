@@ -1119,3 +1119,31 @@ def test_delete_page_asks_first_closes_it_and_selects_its_section(window, monkey
     qt.processEvents()
     QTest.keyClick(window.tree, Qt.Key.Key_Delete)
     assert section.pages == []
+
+
+def test_subject_icons_show_on_cards_and_sidebar_and_are_saved(window, monkeypatch):
+    from lapicero.home import IconPicker
+    names(monkeypatch, "Physics")
+    window.new_subject()
+    subject = window.library.subjects[0]
+    assert window.tree.topLevelItem(0).icon(0).isNull()
+    window.set_subject_icon(subject.id, "∫", "#D44C47")
+    assert (subject.icon, subject.icon_color) == ("∫", "#D44C47")
+    assert not window.tree.topLevelItem(0).icon(0).isNull()
+    window.show_home()
+    card = window.home.cards[0]
+    assert card.icon_button.toolTip() == "Change icon" and not card.icon_button.icon().isNull()
+    reopened = Library.load(window.library.path).subjects[0]
+    assert (reopened.icon, reopened.icon_color) == ("∫", "#D44C47")
+
+    picker = IconPicker("∫", "#D44C47")
+    picker.pick_color("#337EA9")
+    picker.pick_symbol("π")
+    assert picker.result_icon() == ("π", "#337EA9") and picker.result() == IconPicker.DialogCode.Accepted
+    picker = IconPicker()
+    picker.emoji_input.setText("  🧪 ")
+    picker.use_typed_emoji()
+    assert picker.result_icon() == ("🧪", "")  # Emoji keep their own colors.
+    picker = IconPicker("∫", "#D44C47")
+    picker.remove_icon()
+    assert picker.result_icon() == ("", "")

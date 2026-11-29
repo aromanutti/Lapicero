@@ -60,6 +60,15 @@ QPushButton#newSubjectCard {{ background: transparent; border: 2px dashed #D2D2C
     color: {MUTED}; font-size: 12pt; }}
 QPushButton#newSubjectCard:hover {{ border-color: {ACCENT}; color: {ACCENT}; }}
 
+QToolButton#cardIcon {{ border: 0; border-radius: 10px; padding: 4px 8px; background: transparent;
+    color: {MUTED}; }}
+QToolButton#cardIcon:hover {{ background: #EFEFEB; }}
+QToolButton#iconChoice {{ border: 0; border-radius: 8px; padding: 4px; background: transparent; }}
+QToolButton#iconChoice:hover {{ background: #EFEFEB; }}
+QToolButton#colorSwatch {{ border: 2px solid transparent; border-radius: 12px; padding: 1px;
+    background: transparent; }}
+QToolButton#colorSwatch:checked {{ border-color: {ACCENT}; }}
+
 QPushButton#backButton {{ text-align: left; border: 0; border-radius: 8px; padding: 6px 8px;
     background: transparent; color: {MUTED}; font-weight: 600; }}
 QPushButton#backButton:hover {{ background: #ECECE8; color: {INK}; }}

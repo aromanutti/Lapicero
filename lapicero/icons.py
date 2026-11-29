@@ -5,7 +5,7 @@ import struct
 from pathlib import Path
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 
 from .shapes import diagram_strokes, shape_points
 
@@ -262,6 +262,38 @@ def history_icon():
 
 APP_ICON_SIZES = (16, 24, 32, 48, 64, 128, 256)
 APP_ICON_PATH = Path(__file__).parent / "assets" / "lapicero.ico"
+
+
+# Fonts for subject icons: emoji keep their own colors, symbols take the chosen one.
+EMOJI_FONTS = ["Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji"]
+SYMBOL_FONTS = ["Segoe UI Symbol", "Cambria Math", "DejaVu Sans", "Arial Unicode MS"]
+
+
+def subject_icon_pixmap(icon, color="", size=SIZE):
+    """A subject's emoji or symbol drawn in a size x size (logical pixels) square."""
+    pixmap = QPixmap(size * SCALE, size * SCALE)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    pixmap.setDevicePixelRatio(SCALE)
+    if icon:
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        font = QFont()
+        font.setFamilies(SYMBOL_FONTS if color else EMOJI_FONTS + SYMBOL_FONTS)
+        if color:
+            # Never fall back to a color-emoji font: a symbol must take the chosen color.
+            font.setStyleStrategy(QFont.StyleStrategy.NoFontMerging)
+        font.setPixelSize(round(size * .78))
+        painter.setFont(font)
+        painter.setPen(QColor(color) if color else INK)
+        painter.drawText(QRectF(0, 0, size, size), Qt.AlignmentFlag.AlignCenter, icon)
+        painter.end()
+    return pixmap
+
+
+def subject_icon(icon, color="", size=SIZE):
+    """QIcon of a subject's emoji or symbol; a null icon when it has none."""
+    return QIcon(subject_icon_pixmap(icon, color, size)) if icon else QIcon()
 
 
 def _paint_logo(p, size):
