@@ -17,3 +17,4 @@ Branch: refactor/split-canvas-and-window · Delivery: ask-on-risk, no commits wi
 ## Log
 - L1 (2026-11-29) "que le puedo meter a este proyectito pa llevarlo a otro level?" → proposal; user picked: "Deuda tecnica."
 - L2 Baseline at 2f7f0ef: 283 passed, 1 failed — `tests/test_app.py::test_floating_compact_toolbar_and_no_status_bar` (toolbar 887px > 80% of 1100px), pre-existing, out of scope.
+- L3 (2026-11-29) "Confirma los cambios del árbol de trabajo con un mensaje razonable." — T1-T3 committed as 75ad99e.
