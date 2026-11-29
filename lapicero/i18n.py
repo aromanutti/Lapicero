@@ -13,8 +13,8 @@ LANGUAGES = (("English", "en"), ("Español", "es"))
 
 SPANISH = {
     # Library window
-    "Select a page, or create a subject, section and page with +.":
-        "Selecciona una página, o crea una materia, sección y página con +.",
+    "Select a page, or add sections and pages with the + beside each folder.":
+        "Selecciona una página, o agrega secciones y páginas con el + junto a cada carpeta.",
     "New subject": "Nueva materia",
     "New section": "Nueva sección",
     "New subsection": "Nueva subsección",
@@ -31,6 +31,14 @@ SPANISH = {
     "New subject, section or page": "Nueva materia, sección o página",
     "Search pages": "Buscar páginas",
     "SUBJECTS": "MATERIAS",
+    "‹  All subjects": "‹  Todas las materias",
+    "Back to the subject list": "Volver a la lista de materias",
+    "New page or subsection": "Nueva página o subsección",
+    "Choose a subject": "Elige una materia",
+    "+  New subject": "+  Nueva materia",
+    "Open": "Abrir",
+    "Open {name}": "Abrir {name}",
+    "{sections} sections · {pages} pages": "{sections} secciones · {pages} páginas",
     "Grid": "Cuadrícula",
     "Plain": "Lisa",
     "Paper of the selected page": "Papel de la página seleccionada",

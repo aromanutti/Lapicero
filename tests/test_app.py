@@ -134,7 +134,7 @@ def tap(window, x=40, y=50):
 
 def test_create_rename_select_visible_controls_and_infinite_view(window, monkeypatch):
     assert not window.canvas.isEnabled() and not window.canvas.isVisible()
-    assert window.placeholder.isVisible()
+    assert window.home.isVisible()  # The app opens on the subject list.
     assert window.canvas.minimumSize() != window.canvas.maximumSize()
     assert not window.new_page_action.isEnabled() and not window.import_button.isEnabled()
     assert not window.import_action.isEnabled() and not window.undo_button.isEnabled()
@@ -993,3 +993,105 @@ def test_a_key_in_use_moves_to_the_new_action_and_reset_restores_defaults(window
     QTest.keyClick(window.canvas, Qt.Key.Key_P)
     QTest.keyClick(window.canvas, Qt.Key.Key_E)
     assert window.canvas.mode == "eraser"
+
+
+def tree_names(window):
+    """Every name in the sidebar tree, depth first."""
+    found = []
+
+    def visit(item):
+        found.append(item.text(0))
+        for index in range(item.childCount()):
+            visit(item.child(index))
+    for index in range(window.tree.topLevelItemCount()):
+        visit(window.tree.topLevelItem(index))
+    return found
+
+
+def test_home_lists_subjects_and_the_sidebar_shows_only_the_open_one(window, monkeypatch):
+    assert window.stack.currentWidget() is window.home and window.home.isVisible()
+    assert not window.sidebar.isVisible()
+    names(monkeypatch, "Physics", "Vectors", "Calculus", "Limits")
+    window.new_subject()
+    assert window.stack.currentWidget() is window.workspace and window.sidebar.isVisible()
+    window.new_section()
+    physics = window.library.subjects[0]
+    window.show_home()
+    assert window.home.isVisible() and window._page_id is None
+    window.new_subject()
+    window.new_section()
+    calculus = window.library.subjects[1]
+    assert window.subject_id == calculus.id
+    assert tree_names(window) == ["Calculus", "Limits"]
+    window.show_home()
+    cards = window.home.cards
+    assert [card.subject_id for card in cards] == [physics.id, calculus.id]
+    assert "Physics" in cards[0].accessibleName()
+    cards[0].click()
+    assert window.subject_id == physics.id and window.sidebar.isVisible()
+    assert tree_names(window) == ["Physics", "Vectors"]
+    window.back_button.click()
+    assert window.stack.currentWidget() is window.home
+
+
+def test_home_new_subject_card_and_card_menu_rename_and_delete(window, monkeypatch):
+    names(monkeypatch, "Physics")
+    window.home.new_card.click()
+    subject = window.library.subjects[0]
+    assert window.subject_id == subject.id
+    window.show_home()
+    names(monkeypatch, "Mechanics")
+    window.rename_subject(subject.id)
+    assert subject.name == "Mechanics" and "Mechanics" in window.home.cards[0].accessibleName()
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    window.delete_subject(subject.id)
+    assert window.library.subjects == [] and window.home.cards == []
+    assert window.stack.currentWidget() is window.home
+    assert Library.load(window.library.path).subjects == []
+
+
+def test_selecting_a_page_of_another_subject_switches_the_sidebar(window, monkeypatch):
+    names(monkeypatch, "Physics", "Vectors", "Calculus", "Limits", "Epsilon")
+    window.new_subject()
+    window.new_section()
+    window.new_subject()
+    window.new_section()
+    window.new_page()
+    page = window.library.subjects[1].sections[0].pages[0]
+    window.open_subject(window.library.subjects[0].id)
+    assert tree_names(window) == ["Physics", "Vectors"]
+    window._refresh(("page", page.id))
+    assert tree_names(window) == ["Calculus", "Limits", "Epsilon"] and window._page_id == page.id
+
+
+def test_row_plus_buttons_create_sections_pages_and_subsections(window, monkeypatch):
+    names(monkeypatch, "Physics", "Vectors")
+    window.new_subject()
+    subject = window.library.subjects[0]
+    root = window.tree.topLevelItem(0)
+    window.tree.itemWidget(root, 1).click()  # A subject's + adds a section at once.
+    section = subject.sections[0]
+    assert section.name == "Vectors" and window._selected() == ("section", section.id)
+    row = window.tree.itemWidget(window.tree.topLevelItem(0).child(0), 1)
+    menu = row.menu()
+    assert [action.text() for action in menu.actions()] == ["New page", "New subsection"]
+    window.tree.setCurrentItem(window.tree.topLevelItem(0))  # The + acts on its own row.
+    names(monkeypatch, "Page 1")
+    menu.actions()[0].trigger()
+    assert [page.name for page in section.pages] == ["Page 1"]
+    assert window._page_id == section.pages[0].id
+    row = window.tree.itemWidget(window.tree.topLevelItem(0).child(0), 1)
+    names(monkeypatch, "Kinematics")
+    row.menu().actions()[1].trigger()
+    assert [nested.name for nested in section.sections] == ["Kinematics"]
+    assert subject.sections == [section]
+    page_item = window.tree.topLevelItem(0).child(0).child(0)
+    assert page_item.text(0) == "Page 1" and window.tree.itemWidget(page_item, 1) is None
+
+
+def test_new_section_shortcut_adds_a_section_to_the_open_subject(window, monkeypatch):
+    names(monkeypatch, "Physics", "Vectors")
+    window.new_subject()
+    assert window.shortcut_keys["new_section"] == "Ctrl+Shift+N"
+    window.shortcut_actions["new_section"].trigger()
+    assert [section.name for section in window.library.subjects[0].sections] == ["Vectors"]

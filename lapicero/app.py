@@ -10,8 +10,8 @@ from PySide6.QtGui import QAction, QColor, QKeySequence, QPainter, QPainterPath,
 from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QFrame,
                                QGraphicsOpacityEffect, QGridLayout, QHBoxLayout,
                                QApplication, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu,
-                               QMessageBox, QPushButton, QSlider, QToolButton,
-                               QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+                               QHeaderView, QMessageBox, QPushButton, QSlider, QStackedWidget,
+                               QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from . import i18n, icons, theme
 from . import shortcuts as keymap
@@ -19,6 +19,7 @@ from .ai_ops import AiOperations
 from .ask import (ASK_EFFORTS, ASK_MODELS, MCP_CONFIG_FILE, AskPanel, AskPrompt, ClaudeAsk,
                   build_message, build_prompt, build_text_prompt, mcp_config)
 from .bridge import BridgeServer
+from .home import HomePage
 from .chats import CHATS_DIR, ChatStore, chat_title, new_chat as new_chat_record
 from .i18n import tr
 from .library import Library
@@ -169,9 +170,19 @@ class LapiceroWindow(QMainWindow):
         self.setWindowTitle("Lapicero")
         self.resize(1280, 800)
         theme.apply(self)
-        root = QWidget()
+        # Home (one card per subject) and the workspace showing the open subject.
+        self.stack = QStackedWidget()
+        self.setCentralWidget(self.stack)
+        self.subject_id = None
+        self.home = HomePage()
+        self.home.opened.connect(self.open_subject)
+        self.home.create_requested.connect(self.new_subject)
+        self.home.rename_requested.connect(self.rename_subject)
+        self.home.delete_requested.connect(self.delete_subject)
+        self.stack.addWidget(self.home)
+        root = self.workspace = QWidget()
         root.setObjectName("root")
-        self.setCentralWidget(root)
+        self.stack.addWidget(root)
         layout = QHBoxLayout(root)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -201,7 +212,7 @@ class LapiceroWindow(QMainWindow):
         page.setContentsMargins(1, 1, 1, 1)
         page.setSpacing(0)
         page.addWidget(self.view, 1)
-        self.placeholder = QLabel(tr("Select a page, or create a subject, section and page with +."))
+        self.placeholder = QLabel(tr("Select a page, or add sections and pages with the + beside each folder."))
         self.placeholder.setObjectName("placeholder")
         self.placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
         page.addWidget(self.placeholder, 1)
@@ -234,8 +245,7 @@ class LapiceroWindow(QMainWindow):
         for widget in (self.view, self.placeholder, self.page_frame):
             widget.installEventFilter(self)
         self._shortcuts()
-        self._refresh()
-        self._selection_changed()
+        self.show_home()
         self.bridge = None
         self.bridge_error = None
         if ai_bridge:
@@ -293,12 +303,21 @@ class LapiceroWindow(QMainWindow):
         self.search.textChanged.connect(self._filter_tree)
         sidebar.addWidget(self.search)
 
-        label = QLabel(tr("SUBJECTS"))
-        label.setObjectName("sectionLabel")
-        sidebar.addWidget(label)
+        self.back_button = QPushButton(tr("‹  All subjects"))
+        self.back_button.setObjectName("backButton")
+        self.back_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.back_button.setToolTip(tr("Back to the subject list"))
+        self.back_button.clicked.connect(lambda checked=False: self.show_home())
+        sidebar.addWidget(self.back_button)
         self.tree = QTreeWidget()
         self.tree.setObjectName("tree")
         self.tree.setHeaderHidden(True)
+        # Column 1 holds the + button of subject and section rows.
+        self.tree.setColumnCount(2)
+        self.tree.header().setStretchLastSection(False)
+        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        self.tree.header().resizeSection(1, 30)
         self.tree.setIndentation(16)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._tree_menu)
@@ -378,7 +397,7 @@ class LapiceroWindow(QMainWindow):
         return header
 
     def _zoom_pill(self):
-        pill = self.zoom_pill = FloatingToolbar(self.centralWidget(), "zoomPill")
+        pill = self.zoom_pill = FloatingToolbar(self.workspace, "zoomPill")
         canvas = self.canvas
         for text, tip, handler in (("−", "Zoom out", lambda: canvas.set_zoom(canvas.zoom / 1.25)),
                                    ("100%", "Reset zoom{key}", canvas.reset_zoom),
@@ -414,7 +433,7 @@ class LapiceroWindow(QMainWindow):
         return button
 
     def _toolbar(self):
-        bar = FloatingToolbar(self.centralWidget())
+        bar = FloatingToolbar(self.workspace)
         bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         bar.customContextMenuRequested.connect(
             lambda position: self.toolbar_menu().exec(bar.mapToGlobal(position)))
@@ -704,7 +723,7 @@ class LapiceroWindow(QMainWindow):
     def _shortcuts(self):
         """Window-wide shortcuts are actions; page-only ones are read in eventFilter."""
         handlers = {"undo": self.undo, "redo": self.redo, "copy": self.copy, "paste": self.paste,
-                    "new_page": self.new_page, "import_note": self.import_note, "save": self.save,
+                    "new_page": self.new_page, "new_section": self.new_section, "import_note": self.import_note, "save": self.save,
                     "reset_zoom": self.canvas.reset_zoom, "fullscreen": self.toggle_fullscreen,
                     "escape": self._escape}
         assert set(handlers) == {item for item, scope in keymap.SCOPES.items() if scope == keymap.WINDOW}
@@ -812,7 +831,7 @@ class LapiceroWindow(QMainWindow):
     def _place_toolbar(self):
         """Center the floating toolbar over the page area, just below its top edge."""
         widget = self.view if self.view.isVisible() else self.placeholder
-        origin = widget.mapTo(self.centralWidget(), QPoint(0, 0))
+        origin = widget.mapTo(self.workspace, QPoint(0, 0))
         self.toolbar.adjustSize()
         # The card, not the shadow around it, sits 12px below the page's top edge.
         self.toolbar.move(origin.x() + widget.width() // 2 - self.toolbar.width() // 2,
@@ -862,13 +881,77 @@ class LapiceroWindow(QMainWindow):
             item = item.parent()
         return None
 
+    def _subject_holding(self, target):
+        """Id of the subject that holds a ("subject"|"section"|"page", id) target, or None."""
+        if not target:
+            return None
+        kind, identifier = target
+        for subject in self.library.subjects:
+            if kind == "subject" and subject.id == identifier:
+                return subject.id
+            pending = list(subject.sections)
+            while pending:
+                section = pending.pop()
+                if (kind == "section" and section.id == identifier) or (
+                        kind == "page" and any(page.id == identifier for page in section.pages)):
+                    return subject.id
+                pending.extend(section.sections)
+        return None
+
+    def open_subject(self, subject_id):
+        """Show one subject's sections and pages in the sidebar."""
+        if self._subject_holding(("subject", subject_id)) is None:
+            return
+        if subject_id != self.subject_id:
+            self.search.clear()
+        self._refresh(("subject", subject_id))
+
+    def show_home(self):
+        """Back to the subject cards; the open page closes."""
+        self.subject_id = None
+        self.tree.blockSignals(True)
+        self.tree.clear()  # Nothing selected, so the refresh cannot reopen the subject.
+        self.tree.blockSignals(False)
+        self._refresh(None)
+
+    def _row_button(self, item, kind):
+        """The + at the end of a subject or section row: quick section, page or subsection."""
+        button = QToolButton()
+        button.setObjectName("rowAdd")
+        button.setText("+")
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        def run(handler):
+            self.tree.setCurrentItem(item)
+            handler()
+        if kind == "subject":
+            button.setToolTip(tr("New section"))
+            button.clicked.connect(lambda checked=False: run(self.new_section))
+        else:
+            button.setToolTip(tr("New page or subsection"))
+            button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+            menu = QMenu(button)
+            menu.addAction(tr("New page"), lambda: run(self.new_page))
+            menu.addAction(tr("New subsection"), lambda: run(self.new_section))
+            button.setMenu(menu)
+        button.setAccessibleName(button.toolTip())
+        self.tree.setItemWidget(item, 1, button)
+
     def _refresh(self, select=None):
         current = select or self._selected()
+        holder = self._subject_holding(current)
+        if holder is not None:
+            self.subject_id = holder
+        elif self.subject_id is not None and self._subject_holding(("subject", self.subject_id)) is None:
+            self.subject_id = None  # The open subject was deleted.
         self.tree.blockSignals(True)
         self.tree.clear()
         match = None
         for subject in self.library.subjects:
+            if subject.id != self.subject_id:
+                continue
             parent = QTreeWidgetItem(self.tree, [subject.name])
+            self._row_button(parent, "subject")
             parent.setData(0, Qt.ItemDataRole.UserRole, ("subject", subject.id))
             if current == ("subject", subject.id):
                 match = parent
@@ -877,6 +960,7 @@ class LapiceroWindow(QMainWindow):
                 owner, section = pending.pop(0)
                 child = QTreeWidgetItem(owner, [section.name])
                 child.setData(0, Qt.ItemDataRole.UserRole, ("section", section.id))
+                self._row_button(child, "section")
                 if current == ("section", section.id):
                     match = child
                 # Subsections first, then the section's own pages.
@@ -887,9 +971,13 @@ class LapiceroWindow(QMainWindow):
                     if current == ("page", page.id):
                         match = leaf
         self.tree.expandAll()
+        if match is None and self.tree.topLevelItemCount():
+            match = self.tree.topLevelItem(0)  # Keep the open subject selected for its commands.
         self.tree.setCurrentItem(match)
         self.tree.blockSignals(False)
         self._filter_tree(self.search.text())
+        self.home.set_subjects(self.library.subjects)
+        self.stack.setCurrentWidget(self.workspace if self.subject_id else self.home)
         self._selection_changed()
 
     def _selection_changed(self, *_):
@@ -996,6 +1084,8 @@ class LapiceroWindow(QMainWindow):
     def new_section(self):
         """Top-level section under a subject; a subsection under any section or page."""
         selected = self._selected()
+        if not selected and self.subject_id:
+            selected = ("subject", self.subject_id)
         if not selected:
             return
         parent_id = self._section_id()
@@ -1015,11 +1105,16 @@ class LapiceroWindow(QMainWindow):
         else:
             self.delete_section()
 
-    def delete_subject(self):
-        selected = self._selected()
-        if not selected or selected[0] != "subject":
+    def delete_subject(self, subject_id=None):
+        """Delete the given subject, or the one selected in the tree."""
+        if subject_id is None:
+            selected = self._selected()
+            if not selected or selected[0] != "subject":
+                return
+            subject_id = selected[1]
+        if self._subject_holding(("subject", subject_id)) is None:
             return
-        subject = self.library.subject(selected[1])
+        subject = self.library.subject(subject_id)
         choice = QMessageBox.question(
             self, tr("Delete subject"),
             tr("Delete \"{name}\" with all of its sections and pages? This cannot be undone.",
@@ -1056,6 +1151,19 @@ class LapiceroWindow(QMainWindow):
         if name:
             page = self.library.create_page(section_id, name)
             self._refresh(("page", page.id))
+            self.save()
+
+    def rename_subject(self, subject_id):
+        if self._subject_holding(("subject", subject_id)) is None:
+            return
+        subject = self.library.subject(subject_id)
+        name = self._name("Rename subject", subject.name)
+        if name and name != subject.name:
+            self.library.rename_subject(subject_id, name)
+            if self.subject_id == subject_id:
+                self._refresh()
+            else:
+                self.home.set_subjects(self.library.subjects)
             self.save()
 
     def rename_selected(self):
@@ -1283,7 +1391,7 @@ class LapiceroWindow(QMainWindow):
             return
         prompt, gap, pad = self.ask_prompt, 14, 8
         prompt.adjustSize()
-        origin = self.canvas.mapTo(self.centralWidget(), QPoint(0, 0))
+        origin = self.canvas.mapTo(self.workspace, QPoint(0, 0))
         rect = self.canvas.to_widget(self._prompt_region).translated(origin.x(), origin.y())
         left_edge, right_edge = origin.x() + pad, origin.x() + self.canvas.width() - pad
         top_edge = max(origin.y() + pad, self.toolbar.geometry().bottom() + pad)

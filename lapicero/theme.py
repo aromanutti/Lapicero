@@ -48,6 +48,26 @@ QPushButton#footerButton {{ text-align: left; border: 0; border-radius: 8px; pad
 QPushButton#footerButton:hover {{ background: #ECECE8; }}
 QPushButton#footerButton:disabled {{ color: #A8A8A2; }}
 
+QWidget#home, QWidget#homeGrid, QScrollArea#homeScroll, QScrollArea#homeScroll > QWidget {{ background: {BG}; }}
+QLabel#homeTitle {{ font-size: 20pt; font-weight: 600; }}
+QLabel#homeHint {{ color: {MUTED}; font-size: 11pt; }}
+QPushButton#subjectCard {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 16px; }}
+QPushButton#subjectCard:hover {{ border-color: #C9C9C2; background: #FBFBF9; }}
+QPushButton#subjectCard:pressed {{ background: #F2F2EF; }}
+QLabel#cardTitle {{ font-size: 15pt; font-weight: 600; background: transparent; }}
+QLabel#cardSummary {{ color: {MUTED}; background: transparent; }}
+QPushButton#newSubjectCard {{ background: transparent; border: 2px dashed #D2D2CC; border-radius: 16px;
+    color: {MUTED}; font-size: 12pt; }}
+QPushButton#newSubjectCard:hover {{ border-color: {ACCENT}; color: {ACCENT}; }}
+
+QPushButton#backButton {{ text-align: left; border: 0; border-radius: 8px; padding: 6px 8px;
+    background: transparent; color: {MUTED}; font-weight: 600; }}
+QPushButton#backButton:hover {{ background: #ECECE8; color: {INK}; }}
+QToolButton#rowAdd {{ border: 0; border-radius: 6px; background: transparent; color: #8A8A84;
+    font-size: 13pt; font-weight: 600; padding: 0 4px; }}
+QToolButton#rowAdd:hover {{ background: #E2E2DD; color: {INK}; }}
+QToolButton#rowAdd::menu-indicator {{ image: none; width: 0; }}
+
 QFrame#page {{ background: {SURFACE}; border: 1px solid {BORDER}; border-radius: 16px; }}
 /* Toolbar and zoom pill paint their own card and shadow (FloatingToolbar.paintEvent). */
 QFrame#floatingToolbar, QFrame#zoomPill {{ background: transparent; border: 0; }}

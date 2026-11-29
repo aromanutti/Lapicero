@@ -26,6 +26,7 @@ ACTIONS = (
     ("copy", "Copy", "Ctrl+C", WINDOW),
     ("paste", "Paste", "Ctrl+V", WINDOW),
     ("new_page", "New page", "Ctrl+N", WINDOW),
+    ("new_section", "New section", "Ctrl+Shift+N", WINDOW),
     ("import_note", "Import note", "Ctrl+O", WINDOW),
     ("save", "Save", "Ctrl+S", WINDOW),
     ("reset_zoom", "Reset zoom", "Ctrl+0", WINDOW),
