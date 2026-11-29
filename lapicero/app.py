@@ -3,27 +3,30 @@
 import html
 import json
 from pathlib import Path
-from uuid import uuid4
 
-from PySide6.QtCore import QDateTime, QEvent, QPoint, QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import QAction, QColor, QKeySequence, QPainter, QPainterPath, QRegion
+from PySide6.QtCore import QEvent, QPoint, QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import QAction, QKeySequence, QPainterPath, QRegion
 from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QFrame,
                                QGraphicsOpacityEffect, QGridLayout, QHBoxLayout,
                                QApplication, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu,
-                               QMessageBox, QPushButton, QSlider, QToolButton,
-                               QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+                               QHeaderView, QMessageBox, QPushButton, QSlider, QStackedWidget,
+                               QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from . import i18n, icons, theme
+from . import shortcuts as keymap
 from .ai_ops import AiOperations
-from .ask import (ASK_EFFORTS, ASK_MODELS, MCP_CONFIG_FILE, AskPanel, AskPrompt, ClaudeAsk,
-                  build_message, build_prompt, build_text_prompt, mcp_config)
+from .ask import ASK_EFFORTS, ASK_MODELS, AskPanel, AskPrompt
+from .ask_controller import AskController
 from .bridge import BridgeServer
-from .chats import CHATS_DIR, ChatStore, chat_title, new_chat as new_chat_record
+from .home import HomePage, IconPicker
+from .chats import CHATS_DIR
 from .i18n import tr
 from .library import Library
 from .model import Note, NoteFormatError
 from .paths import bridge_info_path, default_library_path
 from .qt_canvas import CanvasView, InkCanvas
+from .toolbar import (DEFAULT_TOOLBAR, PEN_PRESETS, TOOLBAR_GROUPS, TOOLBAR_ITEMS, TOOLBAR_SIZES,
+                      FloatingToolbar, PenPreset, clean_toolbar_items, saved_toolbar_items)
 from .widgets import SegmentedControl, SettingsDialog, link_choices
 
 
@@ -31,110 +34,17 @@ PALETTE = (("Black", "#202020"), ("Blue", "#205bb5"), ("Red", "#b73535"),
            ("Green", "#237346"), ("Purple", "#743f9e"), ("Orange", "#e07b00"),
            ("Yellow", "#ffe600"), ("Pink", "#e8559b"), ("Cyan", "#1aa3c9"),
            ("Gray", "#7a7a7a"))
-HIGHLIGHTER_ALPHA = "80"
-# Pen presets in toolbar order; clicking the active pen opens its color/width panel.
-PEN_PRESETS = (("Black pen", "#202020", 3, False), ("Blue pen", "#205bb5", 3, False),
-               ("Red pen", "#b73535", 3, False), ("Green pen", "#237346", 3, False),
-               ("Yellow highlighter", "#ffe600", 16, True),
-               ("Pink highlighter", "#e8559b", 16, True))
 SHAPE_NAMES = {"line": "Line", "arrow": "Arrow", "rectangle": "Rectangle",
                "ellipse": "Ellipse", "triangle": "Triangle"}
 DIAGRAM_NAMES = {"axes_xy": "XY axes", "axes_xyz": "XYZ axes (3D)", "integral": "Integral"}
 MAX_WIDTH = 40
-TOOLBAR_SIZES = {"small": 26, "medium": 34, "large": 44}  # Icon pixels, in cycle order.
 DRAWING_OPACITY = .25  # Toolbar fades while the pen is down, so ink below stays visible.
 UI_SETTINGS = "ui.json"  # Window preferences beside the library file.
 # Save once the pen has rested this long: writing a whole library after every
 # stroke froze the app between letters. Close and Ctrl+S still save at once.
 AUTOSAVE_DELAY_MS = 1200
-# Every item the toolbar can show: (id, label, group). Separators fall between groups.
-TOOLBAR_ITEMS = (("sidebar", "Show/hide sidebar", "view"),
-                 ("undo", "Undo", "history"), ("redo", "Redo", "history"),
-                 ("lasso", "Lasso select", "tools"), ("eraser", "Eraser", "tools"),
-                 *((name.lower().replace(" ", "_"), name, "tools") for name, *_ in PEN_PRESETS),
-                 ("shapes", "Shapes", "tools"), ("engineering", "Engineering elements", "insert"),
-                 ("ask", "Ask Claude", "ai"),
-                 ("new_page", "New page", "extras"), ("paste", "Paste", "extras"),
-                 ("settings", "Settings", "extras"))
-TOOLBAR_GROUPS = {item: group for item, _, group in TOOLBAR_ITEMS}
-DEFAULT_TOOLBAR = tuple(item for item, _, group in TOOLBAR_ITEMS if group != "extras")
-SHORTCUTS = ("P pen · E eraser · L lasso · S shapes · A ask Claude · Ctrl+C/V copy/paste · Ctrl+↑/↓ width · "
-             "wheel scroll · Shift+wheel sideways · Ctrl+wheel zoom · F11 fullscreen")
-
-
-class FloatingToolbar(QFrame):
-    """Floating card of tools over the page, with its own soft shadow.
-
-    The card and shadow are painted here rather than with a QGraphicsEffect, so the
-    toolbar keeps its single effect slot for fading while the pen is down.
-    """
-
-    SHADOW = (8, 2, 8, 12)  # Left, top, right and bottom room for the shadow.
-    RADIUS = 14
-
-    def __init__(self, parent, name="floatingToolbar"):
-        super().__init__(parent)
-        self.setObjectName(name)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self._layout = QHBoxLayout(self)
-        left, top, right, bottom = self.SHADOW
-        self._layout.setContentsMargins(left + 5, top + 5, right + 5, bottom + 5)
-        self._layout.setSpacing(2)
-        self._separators = []
-
-    def card(self):
-        left, top, right, bottom = self.SHADOW
-        return QRectF(self.rect()).adjusted(left + .5, top + .5, -right - .5, -bottom - .5)
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        card = self.card()
-        painter.setPen(Qt.PenStyle.NoPen)
-        # A soft, slightly lowered shadow: stacked translucent rounded rects.
-        for spread, alpha in ((7, 5), (5, 7), (3, 10), (1.5, 14)):
-            painter.setBrush(QColor(28, 28, 30, alpha))
-            painter.drawRoundedRect(card.adjusted(-spread, -spread + 3, spread, spread + 3),
-                                    self.RADIUS + spread, self.RADIUS + spread)
-        painter.setBrush(QColor(theme.SURFACE))
-        painter.setPen(QColor(theme.BORDER))
-        painter.drawRoundedRect(card, self.RADIUS, self.RADIUS)
-
-    def addWidget(self, widget):
-        self._layout.addWidget(widget)
-
-    def widgets(self):
-        """Widgets in the strip, left to right, separators excluded."""
-        items = (self._layout.itemAt(i).widget() for i in range(self._layout.count()))
-        return [widget for widget in items if widget is not None and widget not in self._separators]
-
-    def set_widgets(self, entries):
-        """Lay out entries left to right; None draws a separator."""
-        while self._layout.count():
-            self._layout.takeAt(0)
-        for line in self._separators:
-            line.deleteLater()
-        self._separators = []
-        for widget in entries:
-            if widget is None:
-                line = QFrame(self)
-                line.setObjectName("separator")
-                line.setFixedSize(1, 20)
-                self._separators.append(line)
-                self._layout.addSpacing(5)
-                self._layout.addWidget(line, 0, Qt.AlignmentFlag.AlignVCenter)
-                self._layout.addSpacing(5)
-            else:
-                self._layout.addWidget(widget)
-
-
-class PenPreset:
-    def __init__(self, name, color, width, highlighter):
-        self.name, self.color, self.width, self.highlighter = name, color, width, highlighter
-
-    @property
-    def ink(self):
-        return self.color + (HIGHLIGHTER_ALPHA if self.highlighter else "")
+# Ends the toolbar's shortcut list: mouse gestures, which are not configurable.
+POINTER_HINTS = "wheel scroll · Shift+wheel sideways · Ctrl+wheel zoom"
 
 
 class LapiceroWindow(QMainWindow):
@@ -159,12 +69,25 @@ class LapiceroWindow(QMainWindow):
 
         # Before any widget: their strings are translated as they are built.
         self.language = i18n.set_language(self._load_ui_settings().get("language", i18n.DEFAULT_LANGUAGE))
+        self.shortcut_keys = keymap.load(self._load_ui_settings().get("shortcuts"))
+        self._key_tips = []  # (widget, tooltip template with {key}, actions, accessible name)
         self.setWindowTitle("Lapicero")
         self.resize(1280, 800)
         theme.apply(self)
-        root = QWidget()
+        # Home (one card per subject) and the workspace showing the open subject.
+        self.stack = QStackedWidget()
+        self.setCentralWidget(self.stack)
+        self.subject_id = None
+        self.home = HomePage()
+        self.home.opened.connect(self.open_subject)
+        self.home.create_requested.connect(self.new_subject)
+        self.home.rename_requested.connect(self.rename_subject)
+        self.home.delete_requested.connect(self.delete_subject)
+        self.home.icon_requested.connect(self.choose_subject_icon)
+        self.stack.addWidget(self.home)
+        root = self.workspace = QWidget()
         root.setObjectName("root")
-        self.setCentralWidget(root)
+        self.stack.addWidget(root)
         layout = QHBoxLayout(root)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -194,11 +117,13 @@ class LapiceroWindow(QMainWindow):
         page.setContentsMargins(1, 1, 1, 1)
         page.setSpacing(0)
         page.addWidget(self.view, 1)
-        self.placeholder = QLabel(tr("Select a page, or create a subject, section and page with +."))
+        self.placeholder = QLabel(tr("Select a page, or add sections and pages with the + beside each folder."))
         self.placeholder.setObjectName("placeholder")
         self.placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
         page.addWidget(self.placeholder, 1)
         row.addWidget(self.page_frame, 1)
+        # Runs questions and saved chats; the panel and prompt below are its widgets.
+        self.ask_controller = AskController(self, self.library.path.parent / CHATS_DIR if self.library.path else None)
         self.ask_panel = AskPanel()
         self.ask_panel.hide()
         self.ask_panel.follow_up.connect(self.ask_text)
@@ -208,14 +133,8 @@ class LapiceroWindow(QMainWindow):
         self.ask_prompt = AskPrompt(root)
         self.ask_prompt.submitted.connect(self._prompt_submitted)
         self.ask_prompt.cancelled.connect(self._close_ask_prompt)
-        self._prompt_region = None
         self.canvas.view_changed.connect(self._place_ask_prompt)
         self.ai = AiOperations(self)
-        self._asks = {}  # ask id -> running ClaudeAsk
-        self._ask_records = {}  # ask id -> chat it was asked in, until it is answered
-        self._session_id = None  # Claude Code session of the current conversation, once known
-        self._chat_record = None  # Saved chat shown in the panel; created by its first question
-        self.chat_store = ChatStore(self.library.path.parent / CHATS_DIR if self.library.path else None)
         self.canvas.region_requested.connect(self.ask_about)
         self._page_id = None
         self.toolbar_size = self._load_ui_settings().get("toolbar_size", "medium")
@@ -227,8 +146,7 @@ class LapiceroWindow(QMainWindow):
         for widget in (self.view, self.placeholder, self.page_frame):
             widget.installEventFilter(self)
         self._shortcuts()
-        self._refresh()
-        self._selection_changed()
+        self.show_home()
         self.bridge = None
         self.bridge_error = None
         if ai_bridge:
@@ -286,16 +204,31 @@ class LapiceroWindow(QMainWindow):
         self.search.textChanged.connect(self._filter_tree)
         sidebar.addWidget(self.search)
 
-        label = QLabel(tr("SUBJECTS"))
-        label.setObjectName("sectionLabel")
-        sidebar.addWidget(label)
+        self.back_button = QPushButton(tr("‹  All subjects"))
+        self.back_button.setObjectName("backButton")
+        self.back_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.back_button.setToolTip(tr("Back to the subject list"))
+        self.back_button.clicked.connect(lambda checked=False: self.show_home())
+        sidebar.addWidget(self.back_button)
         self.tree = QTreeWidget()
         self.tree.setObjectName("tree")
         self.tree.setHeaderHidden(True)
+        # Column 1 holds the + button of subject and section rows.
+        self.tree.setColumnCount(2)
+        self.tree.header().setStretchLastSection(False)
+        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        self.tree.header().resizeSection(1, 30)
         self.tree.setIndentation(16)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._tree_menu)
         self.tree.currentItemChanged.connect(self._selection_changed)
+        # Delete removes the selected page, section or subject (after asking) while the tree has focus.
+        delete_key = QAction(self.tree)
+        delete_key.setShortcut(QKeySequence(QKeySequence.StandardKey.Delete))
+        delete_key.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+        delete_key.triggered.connect(lambda checked=False: self.delete_selected())
+        self.tree.addAction(delete_key)
         sidebar.addWidget(self.tree, 1)
 
         footer = QFrame()
@@ -319,6 +252,9 @@ class LapiceroWindow(QMainWindow):
         menu.addActions([self.new_subject_action, self.new_section_action, self.new_page_action])
         menu.addSeparator()
         menu.addActions([self.rename_action, self.delete_section_action])
+        selected = self._selected()
+        if selected and selected[0] == "subject":
+            menu.addAction(tr("Change icon…"), lambda: self.choose_subject_icon(selected[1]))
         menu.addSeparator()
         menu.addAction(self.import_action)
         menu.exec(self.tree.viewport().mapToGlobal(position))
@@ -364,18 +300,17 @@ class LapiceroWindow(QMainWindow):
         self.fullscreen_button.setObjectName("headerButton")
         self.fullscreen_button.setIcon(icons.fullscreen_icon())
         self.fullscreen_button.setIconSize(QSize(22, 22))
-        self.fullscreen_button.setToolTip(tr("Fullscreen (F11, Esc to leave)"))
-        self.fullscreen_button.setAccessibleName(tr("Fullscreen"))
+        self._key_tip(self.fullscreen_button, "Fullscreen{key}", "fullscreen", "escape", name=tr("Fullscreen"))
         self.fullscreen_button.setCheckable(True)
         self.fullscreen_button.clicked.connect(self.toggle_fullscreen)
         bar.addWidget(self.fullscreen_button)
         return header
 
     def _zoom_pill(self):
-        pill = self.zoom_pill = FloatingToolbar(self.centralWidget(), "zoomPill")
+        pill = self.zoom_pill = FloatingToolbar(self.workspace, "zoomPill")
         canvas = self.canvas
         for text, tip, handler in (("−", "Zoom out", lambda: canvas.set_zoom(canvas.zoom / 1.25)),
-                                   ("100%", "Reset zoom (Ctrl+0)", canvas.reset_zoom),
+                                   ("100%", "Reset zoom{key}", canvas.reset_zoom),
                                    ("+", "Zoom in", lambda: canvas.set_zoom(canvas.zoom * 1.25))):
             button = QToolButton()
             button.setText(text)
@@ -385,6 +320,7 @@ class LapiceroWindow(QMainWindow):
             pill.addWidget(button)
             if text == "100%":
                 self.zoom_label = button
+                self._key_tip(button, tip, "reset_zoom")
         canvas.view_changed.connect(self._zoom_changed)
 
     def _zoom_changed(self):
@@ -407,8 +343,7 @@ class LapiceroWindow(QMainWindow):
         return button
 
     def _toolbar(self):
-        bar = FloatingToolbar(self.centralWidget())
-        bar.setToolTip(tr(SHORTCUTS))
+        bar = FloatingToolbar(self.workspace)
         bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         bar.customContextMenuRequested.connect(
             lambda position: self.toolbar_menu().exec(bar.mapToGlobal(position)))
@@ -420,18 +355,23 @@ class LapiceroWindow(QMainWindow):
         self.sidebar_button = self._tool_button(bar, icons.sidebar_icon(), "Show/hide sidebar", True)
         self.sidebar_button.setChecked(True)
         self.sidebar_button.toggled.connect(self.sidebar.setVisible)
-        self.undo_button = self._tool_button(bar, icons.undo_icon(), "Undo (Ctrl+Z)")
-        self.redo_button = self._tool_button(bar, icons.redo_icon(), "Redo (Ctrl+Y)")
+        self.undo_button = self._key_tip(self._tool_button(bar, icons.undo_icon(), ""), "Undo{key}", "undo")
+        self.redo_button = self._key_tip(self._tool_button(bar, icons.redo_icon(), ""), "Redo{key}", "redo")
         self.undo_button.clicked.connect(self.undo)
         self.redo_button.clicked.connect(self.redo)
         tools = QButtonGroup(self)
         tools.setExclusive(True)
-        self.select_button = self._tool_button(
-            bar, icons.lasso_icon(), "Lasso select (L): drag to move, Delete to remove", True)
-        self.eraser_button = self._tool_button(bar, icons.eraser_icon(), "Eraser (E)", True)
+        self.select_button = self._key_tip(self._tool_button(bar, icons.lasso_icon(), "", True),
+                                           "Lasso select{key}: drag to move, Delete to remove", "lasso")
+        self.hand_button = self._key_tip(self._tool_button(bar, icons.hand_icon(), "", True),
+                                         "Hand select{key}: click an item, or drag a box around several", "hand")
+        self.eraser_button = self._key_tip(self._tool_button(bar, icons.eraser_icon(), "", True),
+                                           "Eraser{key}", "eraser")
         self.select_button.clicked.connect(lambda: self.canvas.set_mode("select"))
+        self.hand_button.clicked.connect(lambda: self.canvas.set_mode("hand"))
         self.eraser_button.clicked.connect(lambda: self.canvas.set_mode("eraser"))
         tools.addButton(self.select_button)
+        tools.addButton(self.hand_button)
         tools.addButton(self.eraser_button)
         self.presets = [PenPreset(*preset) for preset in PEN_PRESETS]
         self.pen_buttons = []
@@ -445,7 +385,8 @@ class LapiceroWindow(QMainWindow):
             tools.addButton(button)
             self.pen_buttons.append(button)
         self.pen_button = self.pen_buttons[0]
-        self.shape_button = self._tool_button(bar, icons.shape_icon("rectangle"), "Shapes (S): drag to draw", True)
+        self.shape_button = self._key_tip(self._tool_button(bar, icons.shape_icon("rectangle"), "", True),
+                                          "Shapes{key}: drag to draw", "shapes")
         self.shape_button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         menu = QMenu(self.shape_button)
         self.shape_actions = {}
@@ -471,52 +412,46 @@ class LapiceroWindow(QMainWindow):
         self.diagram_button.setMenu(menu)
         self.diagram_button.clicked.connect(lambda: self.choose_diagram(self.diagram_kind))
         tools.addButton(self.diagram_button)
-        self.ask_button = self._tool_button(
-            bar, icons.ask_icon(), "Ask Claude (A): drag a box around something, then type a question", True)
+        self.ask_button = self._key_tip(
+            self._tool_button(bar, icons.ask_icon(), "", True),
+            "Ask Claude{key}: drag a box around something, then type a question", "ask")
         self.ask_button.setObjectName("askButton")
         self.ask_button.setText(tr("Ask"))
         self.ask_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.ask_button.clicked.connect(self._ask_mode)
         tools.addButton(self.ask_button)
         # The header is hidden in fullscreen, so the way out moves onto the toolbar.
-        self.exit_fullscreen_button = self._tool_button(bar, icons.fullscreen_icon(), "Leave fullscreen (F11 or Esc)")
+        self.exit_fullscreen_button = self._key_tip(self._tool_button(bar, icons.fullscreen_icon(), ""),
+                                                    "Leave fullscreen{key}", "fullscreen", "escape")
         self.exit_fullscreen_button.clicked.connect(self.toggle_fullscreen)
         self.exit_fullscreen_button.hide()
         extras = {}
         for item, icon, tip, handler in (
-                ("new_page", icons.new_page_icon(), "New page (Ctrl+N)", "new_page"),
-                ("paste", icons.paste_icon(), "Paste (Ctrl+V)", "paste"),
+                ("new_page", icons.new_page_icon(), "New page{key}", "new_page"),
+                ("paste", icons.paste_icon(), "Paste{key}", "paste"),
                 ("settings", icons.settings_icon(), "Settings", "show_settings")):
-            extras[item] = self._tool_button(bar, icon, tip)
+            keyed = "{key}" in tip
+            extras[item] = self._tool_button(bar, icon, "" if keyed else tip)
+            if keyed:
+                self._key_tip(extras[item], tip, item)
             extras[item].clicked.connect(lambda checked=False, h=handler: getattr(self, h)())
         self.new_page_action.changed.connect(
             lambda: extras["new_page"].setEnabled(self.new_page_action.isEnabled()))
-        pens = [item for item, _, _ in TOOLBAR_ITEMS[5:5 + len(self.pen_buttons)]]
+        pens = [item for item, _, _ in TOOLBAR_ITEMS[6:6 + len(self.pen_buttons)]]
         self.toolbar_buttons = {
             "sidebar": self.sidebar_button, "undo": self.undo_button, "redo": self.redo_button,
-            "lasso": self.select_button, "eraser": self.eraser_button,
+            "lasso": self.select_button, "hand": self.hand_button, "eraser": self.eraser_button,
             **dict(zip(pens, self.pen_buttons)),
             "shapes": self.shape_button, "engineering": self.diagram_button, "ask": self.ask_button,
             **extras}
         assert list(self.toolbar_buttons) == [item for item, _, _ in TOOLBAR_ITEMS]
         self._pen_panel()
         self._use_preset(self.presets[0])
-        self.set_toolbar_items(self._load_ui_settings().get("toolbar_items", list(DEFAULT_TOOLBAR)), save=False)
-
-    @staticmethod
-    def _clean_toolbar_items(items):
-        """Known ids, each once, in the given order; anything unusable means the defaults."""
-        if not isinstance(items, list):
-            return list(DEFAULT_TOOLBAR)
-        clean = []
-        for item in items:
-            if isinstance(item, str) and item in TOOLBAR_GROUPS and item not in clean:
-                clean.append(item)
-        return clean
+        self.set_toolbar_items(saved_toolbar_items(self._load_ui_settings()), save=False)
 
     def set_toolbar_items(self, items, save=True):
         """Show these toolbar items in this order, and hide the rest."""
-        self.toolbar_items = self._clean_toolbar_items(items)
+        self.toolbar_items = clean_toolbar_items(items)
         entries, group = [], None
         for item in self.toolbar_items:
             if group is not None and TOOLBAR_GROUPS[item] != group:
@@ -671,16 +606,67 @@ class LapiceroWindow(QMainWindow):
             self.toggle_fullscreen()
 
     def _shortcuts(self):
-        for text, callback in (("Ctrl+N", self.new_page), ("Ctrl+O", self.import_note),
-                               ("Ctrl+S", self.save), ("Ctrl+Z", self.undo),
-                               ("Ctrl+Y", self.redo), ("F11", self.toggle_fullscreen),
-                               ("Escape", self._escape), ("Ctrl+0", self.canvas.reset_zoom),
-                               ("Ctrl+C", self.copy), ("Ctrl+V", self.paste)):
+        """Window-wide shortcuts are actions; page-only ones are read in eventFilter."""
+        handlers = {"undo": self.undo, "redo": self.redo, "copy": self.copy, "paste": self.paste,
+                    "new_page": self.new_page, "new_section": self.new_section, "import_note": self.import_note, "save": self.save,
+                    "reset_zoom": self.canvas.reset_zoom, "fullscreen": self.toggle_fullscreen,
+                    "escape": self._escape}
+        assert set(handlers) == {item for item, scope in keymap.SCOPES.items() if scope == keymap.WINDOW}
+        self.shortcut_actions = {}
+        for item, callback in handlers.items():
             action = QAction(self)
-            action.setShortcut(QKeySequence(text))
             action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
             action.triggered.connect(callback)
             self.addAction(action)
+            self.shortcut_actions[item] = action
+        self.settings_dialog.shortcut_changed.connect(self.set_shortcut)
+        self.settings_dialog.shortcuts_reset.connect(self.reset_shortcuts)
+        self._apply_shortcuts()
+
+    def set_shortcut(self, action, key):
+        """Bind action to key ("" removes its shortcut); an action already using key loses it."""
+        self.shortcut_keys, displaced = keymap.assign(self.shortcut_keys, action, key)
+        notice = "" if not displaced else tr(
+            "{key} was moved from {old} to {new}.", key=self.shortcut_keys[action],
+            old=", ".join(tr(keymap.LABELS[item]) for item in displaced), new=tr(keymap.LABELS[action]))
+        self._apply_shortcuts(notice)
+        self._save_ui_settings()
+
+    def reset_shortcuts(self):
+        self.shortcut_keys = dict(keymap.DEFAULTS)
+        self._apply_shortcuts()
+        self._save_ui_settings()
+
+    def _apply_shortcuts(self, notice=""):
+        for item, action in self.shortcut_actions.items():
+            action.setShortcut(QKeySequence(self.shortcut_keys[item], QKeySequence.SequenceFormat.PortableText))
+        self._canvas_keys = keymap.bound(self.shortcut_keys, keymap.CANVAS)
+        for widget, template, actions, name in self._key_tips:
+            self._show_key_tip(widget, template, actions, name)
+        listed = [f"{key} {tr(keymap.LABELS[item])}" for item, key in self.shortcut_keys.items() if key]
+        self.toolbar.setToolTip(" · ".join(listed + [tr(POINTER_HINTS)]))
+        self.settings_dialog.set_shortcuts(self.shortcut_keys, notice)
+
+    def _key_tip(self, widget, template, *actions, name=None):
+        """Give widget a tooltip naming the current shortcut of actions, kept up to date."""
+        self._key_tips.append((widget, template, actions, name))
+        self._show_key_tip(widget, template, actions, name)
+        return widget
+
+    def _show_key_tip(self, widget, template, actions, name):
+        keys = [self.shortcut_keys[item] for item in actions if self.shortcut_keys[item]]
+        text = tr(template, key=f" ({', '.join(keys)})" if keys else "")
+        widget.setToolTip(text)
+        widget.setAccessibleName(name or text)
+
+    def _canvas_shortcut(self, action):
+        if action == "pen":
+            self._use_preset(self.active_preset)
+        elif action in ("width_up", "width_down"):
+            self.width_slider.setValue(self.width_slider.value() + (1 if action == "width_up" else -1))
+        else:
+            {"eraser": self.eraser_button, "lasso": self.select_button, "hand": self.hand_button,
+             "shapes": self.shape_button, "ask": self.ask_button}[action].click()
 
     def _load_ui_settings(self):
         try:
@@ -701,8 +687,11 @@ class LapiceroWindow(QMainWindow):
 
     def _save_ui_settings(self):
         data = {"toolbar_size": self.toolbar_size, "language": self.language}
+        if hasattr(self, "shortcut_keys"):
+            data["shortcuts"] = keymap.changes(self.shortcut_keys)
         if hasattr(self, "toolbar_items"):
             data["toolbar_items"] = self.toolbar_items
+            data["toolbar_known"] = list(TOOLBAR_GROUPS)
         if hasattr(self, "settings_dialog"):
             # Saved for the next start; this window keeps the language it was built in.
             data["language"] = self.settings_dialog.language_choice.currentData()
@@ -727,7 +716,7 @@ class LapiceroWindow(QMainWindow):
     def _place_toolbar(self):
         """Center the floating toolbar over the page area, just below its top edge."""
         widget = self.view if self.view.isVisible() else self.placeholder
-        origin = widget.mapTo(self.centralWidget(), QPoint(0, 0))
+        origin = widget.mapTo(self.workspace, QPoint(0, 0))
         self.toolbar.adjustSize()
         # The card, not the shadow around it, sits 12px below the page's top edge.
         self.toolbar.move(origin.x() + widget.width() // 2 - self.toolbar.width() // 2,
@@ -758,18 +747,9 @@ class LapiceroWindow(QMainWindow):
                 self._round_view()
             self._place_toolbar()
         if watched is self.canvas and event.type() == QEvent.Type.KeyPress and self.canvas.isEnabled():
-            key, modifiers = event.key(), event.modifiers()
-            if modifiers == Qt.KeyboardModifier.NoModifier:
-                if key == Qt.Key.Key_P:
-                    self._use_preset(self.active_preset)
-                    return True
-                tool = {Qt.Key.Key_E: self.eraser_button, Qt.Key.Key_L: self.select_button,
-                        Qt.Key.Key_S: self.shape_button, Qt.Key.Key_A: self.ask_button}.get(key)
-                if tool is not None:
-                    tool.click()
-                    return True
-            if modifiers == Qt.KeyboardModifier.ControlModifier and key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
-                self.width_slider.setValue(self.width_slider.value() + (1 if key == Qt.Key.Key_Up else -1))
+            action = self._canvas_keys.get(keymap.event_text(event))
+            if action is not None:
+                self._canvas_shortcut(action)
                 return True
         return super().eventFilter(watched, event)
 
@@ -786,13 +766,78 @@ class LapiceroWindow(QMainWindow):
             item = item.parent()
         return None
 
+    def _subject_holding(self, target):
+        """Id of the subject that holds a ("subject"|"section"|"page", id) target, or None."""
+        if not target:
+            return None
+        kind, identifier = target
+        for subject in self.library.subjects:
+            if kind == "subject" and subject.id == identifier:
+                return subject.id
+            pending = list(subject.sections)
+            while pending:
+                section = pending.pop()
+                if (kind == "section" and section.id == identifier) or (
+                        kind == "page" and any(page.id == identifier for page in section.pages)):
+                    return subject.id
+                pending.extend(section.sections)
+        return None
+
+    def open_subject(self, subject_id):
+        """Show one subject's sections and pages in the sidebar."""
+        if self._subject_holding(("subject", subject_id)) is None:
+            return
+        if subject_id != self.subject_id:
+            self.search.clear()
+        self._refresh(("subject", subject_id))
+
+    def show_home(self):
+        """Back to the subject cards; the open page closes."""
+        self.subject_id = None
+        self.tree.blockSignals(True)
+        self.tree.clear()  # Nothing selected, so the refresh cannot reopen the subject.
+        self.tree.blockSignals(False)
+        self._refresh(None)
+
+    def _row_button(self, item, kind):
+        """The + at the end of a subject or section row: quick section, page or subsection."""
+        button = QToolButton()
+        button.setObjectName("rowAdd")
+        button.setText("+")
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        def run(handler):
+            self.tree.setCurrentItem(item)
+            handler()
+        if kind == "subject":
+            button.setToolTip(tr("New section"))
+            button.clicked.connect(lambda checked=False: run(self.new_section))
+        else:
+            button.setToolTip(tr("New page or subsection"))
+            button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+            menu = QMenu(button)
+            menu.addAction(tr("New page"), lambda: run(self.new_page))
+            menu.addAction(tr("New subsection"), lambda: run(self.new_section))
+            button.setMenu(menu)
+        button.setAccessibleName(button.toolTip())
+        self.tree.setItemWidget(item, 1, button)
+
     def _refresh(self, select=None):
         current = select or self._selected()
+        holder = self._subject_holding(current)
+        if holder is not None:
+            self.subject_id = holder
+        elif self.subject_id is not None and self._subject_holding(("subject", self.subject_id)) is None:
+            self.subject_id = None  # The open subject was deleted.
         self.tree.blockSignals(True)
         self.tree.clear()
         match = None
         for subject in self.library.subjects:
+            if subject.id != self.subject_id:
+                continue
             parent = QTreeWidgetItem(self.tree, [subject.name])
+            parent.setIcon(0, icons.subject_icon(subject.icon, subject.icon_color))
+            self._row_button(parent, "subject")
             parent.setData(0, Qt.ItemDataRole.UserRole, ("subject", subject.id))
             if current == ("subject", subject.id):
                 match = parent
@@ -801,6 +846,7 @@ class LapiceroWindow(QMainWindow):
                 owner, section = pending.pop(0)
                 child = QTreeWidgetItem(owner, [section.name])
                 child.setData(0, Qt.ItemDataRole.UserRole, ("section", section.id))
+                self._row_button(child, "section")
                 if current == ("section", section.id):
                     match = child
                 # Subsections first, then the section's own pages.
@@ -811,9 +857,13 @@ class LapiceroWindow(QMainWindow):
                     if current == ("page", page.id):
                         match = leaf
         self.tree.expandAll()
+        if match is None and self.tree.topLevelItemCount():
+            match = self.tree.topLevelItem(0)  # Keep the open subject selected for its commands.
         self.tree.setCurrentItem(match)
         self.tree.blockSignals(False)
         self._filter_tree(self.search.text())
+        self.home.set_subjects(self.library.subjects)
+        self.stack.setCurrentWidget(self.workspace if self.subject_id else self.home)
         self._selection_changed()
 
     def _selection_changed(self, *_):
@@ -833,9 +883,9 @@ class LapiceroWindow(QMainWindow):
         self.new_section_action.setEnabled(bool(selected))
         self.new_section_action.setText(tr("New subsection" if in_section else "New section"))
         self.new_page_action.setEnabled(in_section)
-        self.delete_section_action.setEnabled(bool(selected) and selected[0] in ("subject", "section"))
-        self.delete_section_action.setText(
-            tr("Delete subject…" if selected and selected[0] == "subject" else "Delete section…"))
+        self.delete_section_action.setEnabled(bool(selected))
+        self.delete_section_action.setText(tr({"subject": "Delete subject…", "page": "Delete page…"}.get(
+            selected[0] if selected else "", "Delete section…")))
         self.import_action.setEnabled(in_section)
         self.import_button.setEnabled(in_section)
         self.rename_action.setEnabled(bool(selected))
@@ -920,6 +970,8 @@ class LapiceroWindow(QMainWindow):
     def new_section(self):
         """Top-level section under a subject; a subsection under any section or page."""
         selected = self._selected()
+        if not selected and self.subject_id:
+            selected = ("subject", self.subject_id)
         if not selected:
             return
         parent_id = self._section_id()
@@ -936,14 +988,37 @@ class LapiceroWindow(QMainWindow):
         selected = self._selected()
         if selected and selected[0] == "subject":
             self.delete_subject()
+        elif selected and selected[0] == "page":
+            self.delete_page()
         else:
             self.delete_section()
 
-    def delete_subject(self):
+    def delete_page(self):
         selected = self._selected()
-        if not selected or selected[0] != "subject":
+        if not selected or selected[0] != "page":
             return
-        subject = self.library.subject(selected[1])
+        page = self.library.page(selected[1])
+        choice = QMessageBox.question(
+            self, tr("Delete page"),
+            tr("Delete the page \"{name}\"? This cannot be undone.", name=page.name),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        if choice != QMessageBox.StandardButton.Yes:
+            return
+        section = self.tree.currentItem().parent().data(0, Qt.ItemDataRole.UserRole)
+        self.library.delete_page(page.id)
+        self._refresh(section)
+        self.save()
+
+    def delete_subject(self, subject_id=None):
+        """Delete the given subject, or the one selected in the tree."""
+        if subject_id is None:
+            selected = self._selected()
+            if not selected or selected[0] != "subject":
+                return
+            subject_id = selected[1]
+        if self._subject_holding(("subject", subject_id)) is None:
+            return
+        subject = self.library.subject(subject_id)
         choice = QMessageBox.question(
             self, tr("Delete subject"),
             tr("Delete \"{name}\" with all of its sections and pages? This cannot be undone.",
@@ -980,6 +1055,36 @@ class LapiceroWindow(QMainWindow):
         if name:
             page = self.library.create_page(section_id, name)
             self._refresh(("page", page.id))
+            self.save()
+
+    def choose_subject_icon(self, subject_id):
+        """Open the icon picker for a subject and apply what is chosen."""
+        if self._subject_holding(("subject", subject_id)) is None:
+            return
+        subject = self.library.subject(subject_id)
+        picker = IconPicker(subject.icon, subject.icon_color, self)
+        if picker.exec() == IconPicker.DialogCode.Accepted:
+            self.set_subject_icon(subject_id, *picker.result_icon())
+
+    def set_subject_icon(self, subject_id, icon, color=""):
+        self.library.set_subject_icon(subject_id, icon, color)
+        if self.subject_id == subject_id:
+            self._refresh()
+        else:
+            self.home.set_subjects(self.library.subjects)
+        self.save()
+
+    def rename_subject(self, subject_id):
+        if self._subject_holding(("subject", subject_id)) is None:
+            return
+        subject = self.library.subject(subject_id)
+        name = self._name("Rename subject", subject.name)
+        if name and name != subject.name:
+            self.library.rename_subject(subject_id, name)
+            if self.subject_id == subject_id:
+                self._refresh()
+            else:
+                self.home.set_subjects(self.library.subjects)
             self.save()
 
     def rename_selected(self):
@@ -1050,7 +1155,7 @@ class LapiceroWindow(QMainWindow):
         return True
 
     def stop_bridge(self):
-        for ask in list(self._asks.values()):
+        for ask in list(self.ask_controller.asks.values()):
             ask.cancel()
         if self.bridge is not None:
             self.bridge.stop()
@@ -1058,177 +1163,48 @@ class LapiceroWindow(QMainWindow):
 
     def ask_about(self, region, question=None):
         """Ask Claude about a document region of the open page; returns the ask id or None."""
-        if self._page_id is None:
-            return None
-        if question is None:
-            # Typed in a box beside the region, which stays marked; Enter sends it here again.
-            self._open_ask_prompt(region)
-            return None
-        question = question.strip()
-        if not question:
-            return None
-        page = self.library.page(self._page_id)
-        ask_id = self.ai.create_ask(page, region, question)
-        ask = self.ai.asks[ask_id]
-        self.ask_panel.add_question(ask_id, page.name, question, ask["png"])
-        message = build_message(build_prompt(ask_id, page.name, question, ask["region"]), ask["png"])
-        self._run_ask(ask_id, message)
-        return ask_id
+        return self.ask_controller.ask_about(region, question)
 
     def _ask_mode(self):
-        """Ask tool: mark an area on the page, or type in the chat panel it opens."""
-        self.canvas.set_mode("ask")
-        self.ask_panel.show()
+        self.ask_controller.ask_mode()
 
     def ask_text(self, question):
         """Ask Claude without a marked area, continuing the current conversation; returns the ask id."""
-        question = question.strip()
-        if not question:
-            return None
-        page = self.library.page(self._page_id) if self._page_id is not None else None
-        page_name = page.name if page is not None else None
-        ask_id = uuid4().hex[:12]
-        self.ask_panel.add_question(ask_id, page_name, question)
-        self._run_ask(ask_id, build_message(build_text_prompt(page_name, question)))
-        return ask_id
+        return self.ask_controller.ask_text(question)
 
     def new_chat(self):
-        """Show an empty conversation; the next question starts a new chat.
-
-        Questions still being answered keep running; their answers land in their own chat.
-        """
-        self._save_chat()
-        self._chat_record = None
-        self._session_id = None
-        self.ask_panel.clear()
-        self.ask_panel.open_chat()
+        self.ask_controller.new_chat()
 
     def history_menu(self):
-        """Menu of the chats started on the open page, newest first; picking one reopens it."""
-        menu = QMenu(self)
-        chats = self.chat_store.for_page(self._page_id)
-        if not chats:
-            empty = menu.addAction(tr("No chats on this page yet"))
-            empty.setEnabled(False)
-        for chat in chats:
-            when = QDateTime.fromSecsSinceEpoch(int(chat.get("updated", 0))).toString("dd/MM/yyyy HH:mm")
-            action = menu.addAction(f"{chat_title(chat)}  ·  {when}")
-            action.setCheckable(True)
-            action.setChecked(self._chat_record is not None and chat["id"] == self._chat_record["id"])
-            action.triggered.connect(lambda _checked=False, chat_id=chat["id"]: self.open_chat(chat_id))
-        return menu
+        return self.ask_controller.history_menu()
 
     def _show_history(self):
-        button = self.ask_panel.history_button
-        self.history_menu().popup(button.mapToGlobal(QPoint(0, button.height())))
+        self.ask_controller.show_history()
 
     def open_chat(self, chat_id):
-        """Show a saved chat; the next question continues its Claude Code session."""
-        chat = self.chat_store.chats.get(chat_id)
-        if chat is None or (self._chat_record is not None and chat_id == self._chat_record["id"]):
-            return
-        self._save_chat()
-        self._chat_record = chat
-        self._session_id = chat.get("session_id")
-        self.ask_panel.load(chat["entries"], running=set(self._asks))
+        self.ask_controller.open_chat(chat_id)
 
-    def _save_chat(self):
-        """Write the panel's conversation to the current chat's file."""
-        if self._chat_record is None or not self.ask_panel.entries:
-            return
-        self._chat_record["entries"] = self.ask_panel.saved_entries()
-        self._chat_record["session_id"] = self._session_id
-        self._store_chat(self._chat_record)
+    @property
+    def chat_store(self):
+        return self.ask_controller.chat_store
 
-    def _store_chat(self, chat):
-        try:
-            self.chat_store.save(chat)
-        except OSError as exc:
-            self._set_status(tr("Chat not saved"), tr("Could not save the chat: {error}", error=exc), theme.ERROR)
-
-    def _set_answer(self, ask_id, text, is_error=False, session_id=""):
-        """Put an answer in its chat: the panel when that chat is shown, else its saved file."""
-        chat = self._ask_records.pop(ask_id, self._chat_record)
-        if chat is not None and chat is not self._chat_record:
-            for entry in chat["entries"]:
-                if entry.get("ask_id") == ask_id:
-                    entry["answer"], entry["error"] = text, is_error
-            if session_id:
-                chat["session_id"] = session_id
-            self._store_chat(chat)
-            return
-        if session_id:
-            self._session_id = session_id  # The next question continues from this answer.
-        self.ask_panel.set_answer(ask_id, text, is_error)
-        self._save_chat()
-
-    def _run_ask(self, ask_id, message):
-        """Start Claude Code for a question already shown in the panel, resuming the conversation."""
-        if self._chat_record is None:
-            self._chat_record = new_chat_record(self._page_id)
-        self._ask_records[ask_id] = self._chat_record
-        self._save_chat()
-        if not self.start_bridge():
-            self._set_answer(ask_id, tr("The AI bridge is not running: {error}", error=self.bridge_error), True)
-            return
-        config_path = self.bridge.info_path.parent / MCP_CONFIG_FILE
-        try:
-            config_path.write_text(json.dumps(mcp_config(self.bridge.info_path)), encoding="utf-8")
-        except OSError as exc:
-            self._set_answer(ask_id, tr("Could not write {path}: {error}", path=config_path, error=exc), True)
-            return
-        run = ClaudeAsk(ask_id, message, config_path, config_path.parent, program=self.claude_program,
-                        model=self.ask_model_combo.currentData(), effort=self.ask_effort_combo.currentData(),
-                        resume=self._session_id, parent=self)
-        run.finished.connect(self._answered)
-        self._asks[ask_id] = run
-        run.start()
-
-    def _open_ask_prompt(self, region):
-        self._prompt_region = QRectF(region)
-        self.canvas.set_pending_region(region)
-        self.ask_prompt.open()
-        self._place_ask_prompt()
+    @property
+    def _chat_record(self):
+        return self.ask_controller.chat_record
 
     def _close_ask_prompt(self):
-        self._prompt_region = None
-        self.canvas.set_pending_region(None)
-        self.ask_prompt.hide()
+        self.ask_controller.close_prompt()
 
     def _prompt_submitted(self, question):
-        region = self._prompt_region
-        self._close_ask_prompt()
-        if region is not None:
-            self.ask_about(region, question)
+        self.ask_controller.prompt_submitted(question)
 
     def _place_ask_prompt(self):
-        """Beside the region (right, else left, else below), kept inside the page."""
-        if self._prompt_region is None or not self.ask_prompt.isVisible():
-            return
-        prompt, gap, pad = self.ask_prompt, 14, 8
-        prompt.adjustSize()
-        origin = self.canvas.mapTo(self.centralWidget(), QPoint(0, 0))
-        rect = self.canvas.to_widget(self._prompt_region).translated(origin.x(), origin.y())
-        left_edge, right_edge = origin.x() + pad, origin.x() + self.canvas.width() - pad
-        top_edge = max(origin.y() + pad, self.toolbar.geometry().bottom() + pad)
-        bottom_edge = origin.y() + self.canvas.height() - pad
-        x, y = rect.right() + gap, rect.top()
-        if x + prompt.width() > right_edge:
-            x = rect.left() - gap - prompt.width()
-            if x < left_edge:
-                x, y = rect.left(), rect.bottom() + gap
-        x = max(left_edge, min(x, right_edge - prompt.width()))
-        y = max(top_edge, min(y, bottom_edge - prompt.height()))
-        prompt.move(round(x), round(y))
-        prompt.raise_()
+        self.ask_controller.place_prompt()
 
     claude_program = None  # Tests point this at a fake Claude Code executable.
 
     def _answered(self, ask_id, text, is_error, session_id=""):
-        run = self._asks.pop(ask_id, None)
-        if run is not None:
-            run.deleteLater()
-        self._set_answer(ask_id, text, is_error, session_id)
+        self.ask_controller.answered(ask_id, text, is_error, session_id)
 
     def closeEvent(self, event):
         # Stop the bridge first, then run AI writes already queued, so the save below keeps them.

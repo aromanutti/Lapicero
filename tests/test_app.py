@@ -134,7 +134,7 @@ def tap(window, x=40, y=50):
 
 def test_create_rename_select_visible_controls_and_infinite_view(window, monkeypatch):
     assert not window.canvas.isEnabled() and not window.canvas.isVisible()
-    assert window.placeholder.isVisible()
+    assert window.home.isVisible()  # The app opens on the subject list.
     assert window.canvas.minimumSize() != window.canvas.maximumSize()
     assert not window.new_page_action.isEnabled() and not window.import_button.isEnabled()
     assert not window.import_action.isEnabled() and not window.undo_button.isEnabled()
@@ -259,6 +259,9 @@ def test_shortcuts_focus_and_controls(window, monkeypatch, qt, tmp_path):
     assert window.canvas.mode == "pen"
     QTest.keyClick(window.canvas, Qt.Key.Key_L)
     assert window.canvas.mode == "select" and window.select_button.isChecked()
+    QTest.keyClick(window.canvas, Qt.Key.Key_H)
+    assert window.canvas.mode == "hand" and window.hand_button.isChecked()
+    assert not window.select_button.isChecked()
     QTest.keyClick(window.canvas, Qt.Key.Key_S)
     assert window.canvas.mode == "shape" and window.shape_button.isChecked()
     QTest.keyClick(window.canvas, Qt.Key.Key_P)
@@ -539,7 +542,7 @@ def test_floating_compact_toolbar_and_no_status_bar(window, monkeypatch, qt):
     qt.processEvents()
     assert window.findChild(QStatusBar) is None and window.findChild(QToolBar) is None
     bar, view = window.toolbar, view_rect(window)
-    assert bar.isVisible() and bar.width() < view.width() * 0.75
+    assert bar.isVisible() and bar.width() < view.width() * 0.8
     assert abs(bar.geometry().center().x() - view.center().x()) <= 1
     assert view.top() <= bar.y() <= view.top() + 12
     assert window.status.text() == "Saved" and not bar.isAncestorOf(window.status)
@@ -698,7 +701,7 @@ def test_new_section_on_a_section_creates_a_nested_subsection(window, monkeypatc
 
 def test_delete_section_asks_first_and_closes_its_open_page(window, monkeypatch):
     subject, section, page = populate(window, monkeypatch)
-    assert not window.delete_section_action.isEnabled()  # A page is selected.
+    assert window.delete_section_action.text() == "Delete page…"  # A page is selected.
     window.tree.setCurrentItem(window.tree.topLevelItem(0).child(0))
     assert window.delete_section_action.isEnabled()
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.No)
@@ -798,6 +801,24 @@ def test_toolbar_reset_restores_the_defaults(window, monkeypatch):
     assert toolbar_row(window) == list(DEFAULT_TOOLBAR)
 
 
+def test_a_toolbar_saved_before_the_hand_tool_shows_it_beside_the_lasso_once(qt, tmp_path):
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    old = ["undo", "lasso", "eraser", "ask"]
+    (folder / "ui.json").write_text(json.dumps({"toolbar_items": old}), encoding="utf-8")
+    window = LapiceroWindow(library_path=folder / "library.json")
+    try:
+        assert window.toolbar_items == ["undo", "lasso", "hand", "eraser", "ask"]
+        window.set_toolbar_items(["undo", "lasso", "ask"])  # Removing it afterwards sticks.
+    finally:
+        window.close()
+    window = LapiceroWindow(library_path=folder / "library.json")
+    try:
+        assert window.toolbar_items == ["undo", "lasso", "ask"]
+    finally:
+        window.close()
+
+
 def test_saved_toolbar_ignores_unknown_and_duplicate_items(qt, tmp_path):
     from lapicero.app import DEFAULT_TOOLBAR
     folder = tmp_path / "folder"
@@ -871,3 +892,258 @@ def test_fullscreen_is_not_a_toolbar_item_and_its_exit_is_always_there(window, m
     window.toggle_fullscreen()
     assert window.exit_fullscreen_button.isVisible()
     assert sum(button.isVisible() for button in window.toolbar.widgets()) == 2
+
+
+def ui_settings(window):
+    return json.loads((window.library.path.parent / "ui.json").read_text(encoding="utf-8"))
+
+
+def test_settings_lists_every_shortcut_with_its_current_key(window):
+    from lapicero import shortcuts
+    from PySide6.QtGui import QKeySequence
+    dialog = window.settings_dialog
+    window.show_settings()
+    dialog.focus_shortcuts()
+    assert dialog.pages.currentIndex() == 1
+    assert set(dialog.shortcut_edits) == set(shortcuts.DEFAULTS)
+    for action, key in shortcuts.DEFAULTS.items():
+        shown = dialog.shortcut_edits[action].keySequence()
+        assert shown.toString(QKeySequence.SequenceFormat.PortableText) == key
+    window.show_settings(toolbar=True)
+    assert dialog.pages.currentIndex() == 0  # Customize toolbar still lands on the toolbar list.
+    dialog.accept()
+
+
+def test_recording_a_new_shortcut_rebinds_saves_and_survives_a_restart(window, monkeypatch, qt, tmp_path):
+    populate(window, monkeypatch)
+    edit = window.settings_dialog.shortcut_edits["eraser"]
+    edit.setFocus()
+    QTest.keyClick(edit, Qt.Key.Key_X)
+    assert window.shortcut_keys["eraser"] == "X"
+    assert window.eraser_button.toolTip() == "Eraser (X)"
+    assert "X Eraser" in window.toolbar.toolTip() and "E Eraser" not in window.toolbar.toolTip()
+    window.canvas.setFocus()
+    qt.processEvents()
+    QTest.keyClick(window.canvas, Qt.Key.Key_E)
+    assert window.canvas.mode == "pen"
+    QTest.keyClick(window.canvas, Qt.Key.Key_X)
+    assert window.canvas.mode == "eraser"
+    assert ui_settings(window)["shortcuts"] == {"eraser": "X"}
+
+    again = LapiceroWindow(library_path=tmp_path / "folder" / "library.json", autosave_delay_ms=0)
+    try:
+        assert again.shortcut_keys["eraser"] == "X" and again.shortcut_keys["lasso"] == "L"
+        assert again.eraser_button.toolTip() == "Eraser (X)"
+    finally:
+        again.library._saved = again.library._data()
+        again.close()
+
+
+def test_window_shortcut_can_be_rebound(window, monkeypatch, qt):
+    _, _, page = populate(window, monkeypatch)
+    window.set_shortcut("undo", "Ctrl+U")
+    assert window.undo_button.toolTip() == "Undo (Ctrl+U)"
+    window.canvas.setFocus()
+    qt.processEvents()
+    tap(window)
+    QTest.keyClick(window.canvas, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+    assert len(page.note.strokes) == 1
+    QTest.keyClick(window.canvas, Qt.Key.Key_U, Qt.KeyboardModifier.ControlModifier)
+    assert not page.note.strokes
+
+
+def test_removing_a_shortcut_leaves_the_action_without_one(window, monkeypatch, qt):
+    populate(window, monkeypatch)
+    dialog = window.settings_dialog
+    dialog.shortcut_remove_buttons["lasso"].click()
+    assert window.shortcut_keys["lasso"] == ""
+    assert dialog.shortcut_edits["lasso"].keySequence().isEmpty()
+    assert not dialog.shortcut_remove_buttons["lasso"].isEnabled()
+    assert window.select_button.toolTip() == "Lasso select: drag to move, Delete to remove"
+    window.canvas.setFocus()
+    qt.processEvents()
+    QTest.keyClick(window.canvas, Qt.Key.Key_L)
+    assert window.canvas.mode == "pen"
+    assert ui_settings(window)["shortcuts"] == {"lasso": ""}
+
+
+def test_a_key_in_use_moves_to_the_new_action_and_reset_restores_defaults(window, monkeypatch, qt):
+    from lapicero import shortcuts
+    populate(window, monkeypatch)
+    saves = []
+    monkeypatch.setattr(window, "save", lambda *args: saves.append(True))
+    dialog = window.settings_dialog
+    edit = dialog.shortcut_edits["eraser"]
+    edit.setFocus()
+    QTest.keyClick(edit, Qt.Key.Key_S, Qt.KeyboardModifier.ControlModifier)
+    assert window.shortcut_keys["eraser"] == "Ctrl+S" and window.shortcut_keys["save"] == ""
+    assert dialog.shortcut_notice.text() == "Ctrl+S was moved from Save to Eraser."
+    assert dialog.shortcut_edits["save"].keySequence().isEmpty()
+    assert window.shortcut_actions["save"].shortcut().isEmpty()
+    window.canvas.setFocus()
+    qt.processEvents()
+    QTest.keyClick(window.canvas, Qt.Key.Key_S, Qt.KeyboardModifier.ControlModifier)
+    assert window.canvas.mode == "eraser"
+    assert ui_settings(window)["shortcuts"] == {"eraser": "Ctrl+S", "save": ""}
+
+    dialog.reset_shortcuts_button.click()
+    assert window.shortcut_keys == shortcuts.DEFAULTS
+    assert dialog.shortcut_notice.text() == ""
+    assert ui_settings(window)["shortcuts"] == {}
+    QTest.keyClick(window.canvas, Qt.Key.Key_P)
+    QTest.keyClick(window.canvas, Qt.Key.Key_E)
+    assert window.canvas.mode == "eraser"
+
+
+def tree_names(window):
+    """Every name in the sidebar tree, depth first."""
+    found = []
+
+    def visit(item):
+        found.append(item.text(0))
+        for index in range(item.childCount()):
+            visit(item.child(index))
+    for index in range(window.tree.topLevelItemCount()):
+        visit(window.tree.topLevelItem(index))
+    return found
+
+
+def test_home_lists_subjects_and_the_sidebar_shows_only_the_open_one(window, monkeypatch):
+    assert window.stack.currentWidget() is window.home and window.home.isVisible()
+    assert not window.sidebar.isVisible()
+    names(monkeypatch, "Physics", "Vectors", "Calculus", "Limits")
+    window.new_subject()
+    assert window.stack.currentWidget() is window.workspace and window.sidebar.isVisible()
+    window.new_section()
+    physics = window.library.subjects[0]
+    window.show_home()
+    assert window.home.isVisible() and window._page_id is None
+    window.new_subject()
+    window.new_section()
+    calculus = window.library.subjects[1]
+    assert window.subject_id == calculus.id
+    assert tree_names(window) == ["Calculus", "Limits"]
+    window.show_home()
+    cards = window.home.cards
+    assert [card.subject_id for card in cards] == [physics.id, calculus.id]
+    assert "Physics" in cards[0].accessibleName()
+    cards[0].click()
+    assert window.subject_id == physics.id and window.sidebar.isVisible()
+    assert tree_names(window) == ["Physics", "Vectors"]
+    window.back_button.click()
+    assert window.stack.currentWidget() is window.home
+
+
+def test_home_new_subject_card_and_card_menu_rename_and_delete(window, monkeypatch):
+    names(monkeypatch, "Physics")
+    window.home.new_card.click()
+    subject = window.library.subjects[0]
+    assert window.subject_id == subject.id
+    window.show_home()
+    names(monkeypatch, "Mechanics")
+    window.rename_subject(subject.id)
+    assert subject.name == "Mechanics" and "Mechanics" in window.home.cards[0].accessibleName()
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    window.delete_subject(subject.id)
+    assert window.library.subjects == [] and window.home.cards == []
+    assert window.stack.currentWidget() is window.home
+    assert Library.load(window.library.path).subjects == []
+
+
+def test_selecting_a_page_of_another_subject_switches_the_sidebar(window, monkeypatch):
+    names(monkeypatch, "Physics", "Vectors", "Calculus", "Limits", "Epsilon")
+    window.new_subject()
+    window.new_section()
+    window.new_subject()
+    window.new_section()
+    window.new_page()
+    page = window.library.subjects[1].sections[0].pages[0]
+    window.open_subject(window.library.subjects[0].id)
+    assert tree_names(window) == ["Physics", "Vectors"]
+    window._refresh(("page", page.id))
+    assert tree_names(window) == ["Calculus", "Limits", "Epsilon"] and window._page_id == page.id
+
+
+def test_row_plus_buttons_create_sections_pages_and_subsections(window, monkeypatch):
+    names(monkeypatch, "Physics", "Vectors")
+    window.new_subject()
+    subject = window.library.subjects[0]
+    root = window.tree.topLevelItem(0)
+    window.tree.itemWidget(root, 1).click()  # A subject's + adds a section at once.
+    section = subject.sections[0]
+    assert section.name == "Vectors" and window._selected() == ("section", section.id)
+    row = window.tree.itemWidget(window.tree.topLevelItem(0).child(0), 1)
+    menu = row.menu()
+    assert [action.text() for action in menu.actions()] == ["New page", "New subsection"]
+    window.tree.setCurrentItem(window.tree.topLevelItem(0))  # The + acts on its own row.
+    names(monkeypatch, "Page 1")
+    menu.actions()[0].trigger()
+    assert [page.name for page in section.pages] == ["Page 1"]
+    assert window._page_id == section.pages[0].id
+    row = window.tree.itemWidget(window.tree.topLevelItem(0).child(0), 1)
+    names(monkeypatch, "Kinematics")
+    row.menu().actions()[1].trigger()
+    assert [nested.name for nested in section.sections] == ["Kinematics"]
+    assert subject.sections == [section]
+    page_item = window.tree.topLevelItem(0).child(0).child(0)
+    assert page_item.text(0) == "Page 1" and window.tree.itemWidget(page_item, 1) is None
+
+
+def test_new_section_shortcut_adds_a_section_to_the_open_subject(window, monkeypatch):
+    names(monkeypatch, "Physics", "Vectors")
+    window.new_subject()
+    assert window.shortcut_keys["new_section"] == "Ctrl+Shift+N"
+    window.shortcut_actions["new_section"].trigger()
+    assert [section.name for section in window.library.subjects[0].sections] == ["Vectors"]
+
+
+def test_delete_page_asks_first_closes_it_and_selects_its_section(window, monkeypatch, qt):
+    subject, section, page = populate(window, monkeypatch)
+    names(monkeypatch, "Keep")
+    window.new_page()
+    keep = section.pages[1]
+    window.tree.setCurrentItem(window.tree.topLevelItem(0).child(0).child(0))
+    assert window._page_id == page.id
+    assert window.delete_section_action.isEnabled() and window.delete_section_action.text() == "Delete page…"
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.No)
+    window.delete_section_action.trigger()
+    assert section.pages == [page, keep]
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    window.delete_section_action.trigger()
+    assert section.pages == [keep]
+    assert window._page_id is None and window._selected() == ("section", section.id)
+    assert [p.name for p in Library.load(window.library.path).subjects[0].sections[0].pages] == ["Keep"]
+    # The Delete key in the tree removes the selected page too.
+    window.tree.setCurrentItem(window.tree.topLevelItem(0).child(0).child(0))
+    window.tree.setFocus()
+    qt.processEvents()
+    QTest.keyClick(window.tree, Qt.Key.Key_Delete)
+    assert section.pages == []
+
+
+def test_subject_icons_show_on_cards_and_sidebar_and_are_saved(window, monkeypatch):
+    from lapicero.home import IconPicker
+    names(monkeypatch, "Physics")
+    window.new_subject()
+    subject = window.library.subjects[0]
+    assert window.tree.topLevelItem(0).icon(0).isNull()
+    window.set_subject_icon(subject.id, "∫", "#D44C47")
+    assert (subject.icon, subject.icon_color) == ("∫", "#D44C47")
+    assert not window.tree.topLevelItem(0).icon(0).isNull()
+    window.show_home()
+    card = window.home.cards[0]
+    assert card.icon_button.toolTip() == "Change icon" and not card.icon_button.icon().isNull()
+    reopened = Library.load(window.library.path).subjects[0]
+    assert (reopened.icon, reopened.icon_color) == ("∫", "#D44C47")
+
+    picker = IconPicker("∫", "#D44C47")
+    picker.pick_color("#337EA9")
+    picker.pick_symbol("π")
+    assert picker.result_icon() == ("π", "#337EA9") and picker.result() == IconPicker.DialogCode.Accepted
+    picker = IconPicker()
+    picker.emoji_input.setText("  🧪 ")
+    picker.use_typed_emoji()
+    assert picker.result_icon() == ("🧪", "")  # Emoji keep their own colors.
+    picker = IconPicker("∫", "#D44C47")
+    picker.remove_icon()
+    assert picker.result_icon() == ("", "")

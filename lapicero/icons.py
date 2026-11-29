@@ -5,7 +5,7 @@ import struct
 from pathlib import Path
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 
 from .shapes import diagram_strokes, shape_points
 
@@ -78,6 +78,28 @@ def lasso_icon():
         _outline(p, 1.6)
         path = QPainterPath(QPointF(11, 19))
         path.cubicTo(QPointF(8, 24), QPointF(14, 26), QPointF(11, 29))
+        p.drawPath(path)
+    return _canvas(paint)
+
+
+def hand_icon():
+    """Pointing hand: index finger up, the other fingers folded into the palm."""
+    def paint(p):
+        _outline(p, 1.6)
+        path = QPainterPath(QPointF(12, 17))
+        path.lineTo(QPointF(12, 6.5))
+        path.cubicTo(QPointF(12, 4), QPointF(16, 4), QPointF(16, 6.5))
+        path.lineTo(QPointF(16, 15))
+        path.cubicTo(QPointF(16, 12.5), QPointF(19.5, 12.5), QPointF(19.5, 15))
+        path.cubicTo(QPointF(19.5, 12.8), QPointF(23, 12.8), QPointF(23, 15.5))
+        path.cubicTo(QPointF(23, 13.5), QPointF(26.5, 13.5), QPointF(26.5, 16))
+        path.lineTo(QPointF(26.5, 21))
+        path.cubicTo(QPointF(26.5, 25.5), QPointF(24, 28), QPointF(20, 28))
+        path.lineTo(QPointF(17, 28))
+        path.cubicTo(QPointF(14.5, 28), QPointF(13, 27), QPointF(11.5, 25))
+        path.lineTo(QPointF(7.5, 19.5))
+        path.cubicTo(QPointF(6.3, 17.8), QPointF(8.5, 15.8), QPointF(10.2, 17.3))
+        path.closeSubpath()
         p.drawPath(path)
     return _canvas(paint)
 
@@ -240,6 +262,38 @@ def history_icon():
 
 APP_ICON_SIZES = (16, 24, 32, 48, 64, 128, 256)
 APP_ICON_PATH = Path(__file__).parent / "assets" / "lapicero.ico"
+
+
+# Fonts for subject icons: emoji keep their own colors, symbols take the chosen one.
+EMOJI_FONTS = ["Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji"]
+SYMBOL_FONTS = ["Segoe UI Symbol", "Cambria Math", "DejaVu Sans", "Arial Unicode MS"]
+
+
+def subject_icon_pixmap(icon, color="", size=SIZE):
+    """A subject's emoji or symbol drawn in a size x size (logical pixels) square."""
+    pixmap = QPixmap(size * SCALE, size * SCALE)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    pixmap.setDevicePixelRatio(SCALE)
+    if icon:
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        font = QFont()
+        font.setFamilies(SYMBOL_FONTS if color else EMOJI_FONTS + SYMBOL_FONTS)
+        if color:
+            # Never fall back to a color-emoji font: a symbol must take the chosen color.
+            font.setStyleStrategy(QFont.StyleStrategy.NoFontMerging)
+        font.setPixelSize(round(size * .78))
+        painter.setFont(font)
+        painter.setPen(QColor(color) if color else INK)
+        painter.drawText(QRectF(0, 0, size, size), Qt.AlignmentFlag.AlignCenter, icon)
+        painter.end()
+    return pixmap
+
+
+def subject_icon(icon, color="", size=SIZE):
+    """QIcon of a subject's emoji or symbol; a null icon when it has none."""
+    return QIcon(subject_icon_pixmap(icon, color, size)) if icon else QIcon()
 
 
 def _paint_logo(p, size):

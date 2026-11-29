@@ -52,6 +52,24 @@ class Subject:
     id: str
     name: str
     sections: list[Section] = field(default_factory=list)
+    icon: str = ""  # An emoji or a one-color symbol; "" for none.
+    icon_color: str = ""  # "#RRGGBB" for a symbol; "" keeps the default ink (emoji have their own colors).
+
+
+MAX_ICON_LENGTH = 16  # Room for emoji built from several code points (flags, skin tones, ZWJ).
+
+
+def _icon(icon, color):
+    """A clean (icon, color) pair, or ValueError."""
+    if not isinstance(icon, str) or not isinstance(color, str):
+        raise ValueError("Icon and color must be text")
+    icon = icon.strip()
+    if len(icon) > MAX_ICON_LENGTH:
+        raise ValueError("Icon is too long")
+    if color and (len(color) != 7 or color[0] != "#"
+                  or any(c not in "0123456789abcdefABCDEF" for c in color[1:])):
+        raise ValueError("Icon color must be #RRGGBB")
+    return (icon, color) if icon else ("", "")
 
 
 def _name(value):
@@ -155,6 +173,17 @@ def _section_data(section):
     return data
 
 
+def _subject_data(subject):
+    data = {"id": subject.id, "name": subject.name,
+            "sections": [_section_data(section) for section in subject.sections]}
+    # Only write icon keys when set, so libraries without icons keep their old format.
+    if subject.icon:
+        data["icon"] = subject.icon
+        if subject.icon_color:
+            data["icon_color"] = subject.icon_color
+    return data
+
+
 def _walk(sections):
     """Yield every section in the tree, parents before their subsections."""
     for section in sections:
@@ -171,12 +200,21 @@ def _parse(data):
     seen = set()
     subjects = []
     for item in data["subjects"]:
-        _fields(item, ("id", "name", "sections"))
+        # Subjects saved before icons existed, or without one, have no icon keys.
+        if isinstance(item, dict):
+            item = {"icon": "", "icon_color": "", **item}
+        _fields(item, ("id", "name", "sections", "icon", "icon_color"))
         sid, name = _identity(item, seen)
         if not isinstance(item["sections"], list):
             raise LibraryFormatError("Sections must be a list")
+        try:
+            icon = _icon(item["icon"], item["icon_color"])
+        except ValueError as exc:
+            raise LibraryFormatError(str(exc)) from exc
+        if icon != (item["icon"], item["icon_color"]):
+            raise LibraryFormatError("Invalid subject icon")
         sections = [_section(child, seen) for child in item["sections"]]
-        subjects.append(Subject(sid, name, sections))
+        subjects.append(Subject(sid, name, sections, *icon))
     return subjects
 
 
@@ -195,9 +233,7 @@ class Library:
         self._owned_bytes = None
 
     def _data(self):
-        return {"version": LIBRARY_VERSION, "subjects": [
-            {"id": subject.id, "name": subject.name,
-             "sections": [_section_data(section) for section in subject.sections]}
+        return {"version": LIBRARY_VERSION, "subjects": [_subject_data(subject)
             for subject in self.subjects]}
 
     @property
@@ -267,6 +303,19 @@ class Library:
         page = Page(uuid4().hex, _name(name))
         section.pages.append(page)
         return page
+
+    def delete_page(self, identifier):
+        """Remove one page; return it."""
+        for section in self.all_sections():
+            for index, page in enumerate(section.pages):
+                if page.id == identifier:
+                    return section.pages.pop(index)
+        raise KeyError(identifier)
+
+    def set_subject_icon(self, identifier, icon, color=""):
+        """Give a subject an emoji or symbol (with an optional #RRGGBB color); "" removes it."""
+        subject = self.subject(identifier)
+        subject.icon, subject.icon_color = _icon(icon, color)
 
     def rename_subject(self, identifier, name):
         self.subject(identifier).name = _name(name)
@@ -377,6 +426,11 @@ class Library:
 
         for subject in self.subjects:
             identity(subject)
+            try:
+                if _icon(subject.icon, subject.icon_color) != (subject.icon, subject.icon_color):
+                    raise ValueError("Icon must be trimmed")
+            except ValueError as exc:
+                raise LibraryFormatError(f"Invalid subject icon: {exc}") from exc
             for section in _walk(subject.sections):
                 identity(section)
                 if not isinstance(section.sections, list):

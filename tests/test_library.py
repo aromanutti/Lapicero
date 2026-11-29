@@ -397,3 +397,38 @@ def test_delete_subject_removes_it_with_everything_inside():
         library.section(section.id)
     with pytest.raises(KeyError):
         library.delete_subject(subject.id)
+
+
+def test_delete_page_removes_only_that_page():
+    library, subject, section, page = make_page()
+    keep = library.create_page(section.id, "Keep")
+    assert library.delete_page(page.id) is page
+    assert section.pages == [keep]
+    with pytest.raises(KeyError):
+        library.page(page.id)
+    with pytest.raises(KeyError):
+        library.delete_page(page.id)
+
+
+def test_subject_icon_and_color_round_trip_and_stay_optional(tmp_path):
+    library = Library(path=tmp_path / "library.json")
+    plain = library.create_subject("Plain")
+    library.save()
+    saved = json.loads(library.path.read_text(encoding="utf-8"))
+    assert set(saved["subjects"][0]) == {"id", "name", "sections"}  # No icon: old format kept.
+    physics = library.create_subject("Physics")
+    library.set_subject_icon(physics.id, "∫", "#337EA9")
+    library.set_subject_icon(plain.id, "📚")
+    library.save()
+    reopened = Library.load(library.path)
+    assert [(s.icon, s.icon_color) for s in reopened.subjects] == [("📚", ""), ("∫", "#337EA9")]
+    library.set_subject_icon(physics.id, "")
+    assert (physics.icon, physics.icon_color) == ("", "")
+    for icon, color in (("x" * 17, ""), (3, ""), ("∫", "blue"), ("∫", "#12345")):
+        with pytest.raises(ValueError):
+            library.set_subject_icon(plain.id, icon, color)
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"version": saved["version"], "subjects": [
+        {"id": "a", "name": "A", "sections": [], "icon": "∫", "icon_color": "red"}]}), encoding="utf-8")
+    with pytest.raises(LibraryFormatError):
+        Library.load(bad)
