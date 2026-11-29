@@ -224,26 +224,32 @@ def swatch_icon(color):
 
 
 def ask_icon():
-    """Dashed selection box with a speech bubble: ask Claude about an area."""
+    """Speech bubble with a sparkle: ask Claude. Accent blue, white while the tool is active."""
 
-    def paint(p):
-        pen = QPen(INK, 1.4, Qt.PenStyle.DashLine)
-        p.setPen(pen)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawRect(QRectF(3, 3, 17, 15))
-        _outline(p, 1.5)
-        p.setBrush(QColor("#d9e8fb"))
-        bubble = QPainterPath()
-        bubble.addRoundedRect(QRectF(13, 13, 16, 12), 4, 4)
-        bubble.moveTo(17, 25)
-        bubble.lineTo(15, 29.5)
-        bubble.lineTo(21, 25)
-        p.drawPath(bubble.simplified())
-        p.setPen(QPen(QColor("#2f7de1"), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        for x in (17.5, 21, 24.5):
-            p.drawPoint(QPointF(x, 19))
+    def painter_for(color):
+        def paint(p):
+            _outline(p, 2.2, color)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            bubble = QPainterPath()
+            bubble.addRoundedRect(QRectF(4, 5, 24, 18), 6, 6)
+            bubble.moveTo(10, 22)
+            bubble.lineTo(8.5, 28)
+            bubble.lineTo(16, 22)
+            p.drawPath(bubble.simplified())
+            # Four-point sparkle centred in the bubble.
+            cx, cy, r, w = 16, 14, 5.5, 1.6
+            star = QPolygonF([QPointF(cx, cy - r), QPointF(cx + w, cy - w), QPointF(cx + r, cy),
+                              QPointF(cx + w, cy + w), QPointF(cx, cy + r), QPointF(cx - w, cy + w),
+                              QPointF(cx - r, cy), QPointF(cx - w, cy - w)])
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(color)
+            p.drawPolygon(star)
+        return paint
 
-    return _canvas(paint)
+    icon = _canvas(painter_for(QColor("#2F4FD8")))
+    active = _canvas(painter_for(QColor("#FFFFFF")))
+    icon.addPixmap(active.pixmap(SIZE * SCALE), QIcon.Mode.Normal, QIcon.State.On)
+    return icon
 
 
 def history_icon():

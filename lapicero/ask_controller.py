@@ -45,9 +45,8 @@ class AskController:
         return ask_id
 
     def ask_mode(self):
-        """Ask tool: mark an area on the page, or type in the chat panel it opens."""
+        """Ask tool: mark an area on the page; the chat panel opens only once a question is sent."""
         self.window.canvas.set_mode("ask")
-        self.window.ask_panel.show()
 
     def ask_text(self, question):
         """Ask Claude without a marked area, continuing the current conversation; returns the ask id."""

@@ -496,9 +496,9 @@ def test_new_chat_clears_the_panel_and_does_not_resume(qt, window, tmp_path):
     assert window.ask_panel.answer(second) == "Saw 'two', 1 pages, flags {} (no image)"
 
 
-def test_ask_button_opens_the_chat_panel(qt, window):
+def test_ask_button_marks_an_area_without_opening_the_chat_panel(qt, window):
     window.ask_button.click()
-    assert window.canvas.mode == "ask" and window.ask_panel.isVisible()
+    assert window.canvas.mode == "ask" and not window.ask_panel.isVisible()
 
 
 def test_answers_render_latex_and_markdown_without_raw_html(qt, window):
