@@ -18,6 +18,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QInputDialog
 
 from lapicero.app import LapiceroWindow
+from lapicero.ask import REVIEW_COLOR
 from lapicero.bridge import BridgeError
 from lapicero.ink_text import text_strokes
 from lapicero.model import Stroke
@@ -642,3 +643,42 @@ def test_reopening_a_chat_while_it_is_answering_shows_the_answer_when_it_arrives
     assert window.ask_panel.answer(slow) is None and not window.ask_panel.input.isEnabled()  # Still thinking.
     wait_for(qt, lambda: window.ask_panel.answer(slow) is not None)
     assert window.ask_panel.answer(slow).startswith("Saw 'slow question'")
+
+
+def _captured_runs(window, monkeypatch):
+    runs = []
+    monkeypatch.setattr(window.ask_controller, "_run_ask", lambda ask_id, message: runs.append((ask_id, message)))
+    return runs
+
+
+def _prompt_text(message):
+    return next(part["text"] for part in json.loads(message)["message"]["content"] if part["type"] == "text")
+
+
+def test_check_my_work_button_asks_claude_to_mark_the_wrong_step_in_red(qt, window, monkeypatch):
+    runs = _captured_runs(window, monkeypatch)
+    window.ask_about(QRectF(30, 30, 100, 70))
+    window.ask_prompt.review_button.click()
+    assert not window.ask_prompt.isVisible() and window.canvas.pending_region is None
+    (ask_id, message), = runs
+    assert window.ask_panel.entries[-1][0] == ask_id
+    text = _prompt_text(message)
+    assert "Check my work" in text
+    assert "first incorrect step" in text and REVIEW_COLOR in text and "ellipse" in text
+    assert "x=30, y=30, width=100, height=70" in text
+
+
+def test_check_my_work_includes_typed_context(qt, window, monkeypatch):
+    runs = _captured_runs(window, monkeypatch)
+    window.ask_about(QRectF(30, 30, 100, 70))
+    window.ask_prompt.input.setPlainText("es una integral por partes")
+    window.ask_prompt.review_button.click()
+    (_, message), = runs
+    assert "es una integral por partes" in _prompt_text(message)
+
+
+def test_plain_questions_do_not_get_review_instructions(qt, window, monkeypatch):
+    runs = _captured_runs(window, monkeypatch)
+    window.ask_about(QRectF(30, 30, 100, 70), "¿qué es esto?")
+    (_, message), = runs
+    assert "first incorrect step" not in _prompt_text(message)

@@ -179,6 +179,9 @@ SPANISH = {
         "Intro envía · Mayús+Intro nueva línea · Esc cancela",
     "Enter to send · Esc to cancel": "Intro para enviar · Esc para cancelar",
     "Send": "Enviar",
+    "Check my work": "Revisar mi resolución",
+    "Claude circles the first wrong step in red and explains it":
+        "Claude encierra en rojo el primer paso con error y lo explica",
     "Ask Claude": "Preguntar a Claude",
     "Hide answers": "Ocultar respuestas",
     "Show or hide the Claude chat": "Mostrar u ocultar el chat de Claude",
