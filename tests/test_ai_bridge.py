@@ -501,6 +501,22 @@ def test_ask_button_marks_an_area_without_opening_the_chat_panel(qt, window):
     assert window.canvas.mode == "ask" and not window.ask_panel.isVisible()
 
 
+def test_header_chat_button_toggles_the_chat_panel_and_tracks_it(qt, window, tmp_path):
+    fake = tmp_path / "fake_claude.py"
+    fake.write_text(FAKE_CLAUDE, encoding="utf-8")
+    window.claude_program = [sys.executable, str(fake)]
+    assert not window.chat_button.isChecked()
+    window.chat_button.click()
+    assert window.ask_panel.isVisible() and window.chat_button.isChecked()
+    window.ask_panel.close_button.click()  # Closed from the panel itself.
+    assert not window.ask_panel.isVisible() and not window.chat_button.isChecked()
+    window.chat_button.click()
+    window.chat_button.click()
+    assert not window.ask_panel.isVisible() and not window.chat_button.isChecked()
+    window.ask_about(QRectF(0, 0, 50, 50), question="hi")  # Sending a question opens it too.
+    assert window.ask_panel.isVisible() and window.chat_button.isChecked()
+
+
 def test_answers_render_latex_and_markdown_without_raw_html(qt, window):
     panel = window.ask_panel
     panel.add_question("a1", "Page 1", "integral of $x$?", png=None)

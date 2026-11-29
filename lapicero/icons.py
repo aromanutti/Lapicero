@@ -223,31 +223,41 @@ def swatch_icon(color):
     return _canvas(paint)
 
 
+def _sparkle_bubble(color):
+    """Painter for a speech bubble with a four-point sparkle inside, in one color."""
+
+    def paint(p):
+        _outline(p, 2.2, color)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        bubble = QPainterPath()
+        bubble.addRoundedRect(QRectF(4, 5, 24, 18), 6, 6)
+        bubble.moveTo(10, 22)
+        bubble.lineTo(8.5, 28)
+        bubble.lineTo(16, 22)
+        p.drawPath(bubble.simplified())
+        cx, cy, r, w = 16, 14, 5.5, 1.6
+        star = QPolygonF([QPointF(cx, cy - r), QPointF(cx + w, cy - w), QPointF(cx + r, cy),
+                          QPointF(cx + w, cy + w), QPointF(cx, cy + r), QPointF(cx - w, cy + w),
+                          QPointF(cx - r, cy), QPointF(cx - w, cy - w)])
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(color)
+        p.drawPolygon(star)
+
+    return paint
+
+
 def ask_icon():
-    """Speech bubble with a sparkle: ask Claude. Accent blue, white while the tool is active."""
+    """Ask Claude: accent blue, white while the tool is active."""
+    icon = _canvas(_sparkle_bubble(QColor("#2F4FD8")))
+    active = _canvas(_sparkle_bubble(QColor("#FFFFFF")))
+    icon.addPixmap(active.pixmap(SIZE * SCALE), QIcon.Mode.Normal, QIcon.State.On)
+    return icon
 
-    def painter_for(color):
-        def paint(p):
-            _outline(p, 2.2, color)
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            bubble = QPainterPath()
-            bubble.addRoundedRect(QRectF(4, 5, 24, 18), 6, 6)
-            bubble.moveTo(10, 22)
-            bubble.lineTo(8.5, 28)
-            bubble.lineTo(16, 22)
-            p.drawPath(bubble.simplified())
-            # Four-point sparkle centred in the bubble.
-            cx, cy, r, w = 16, 14, 5.5, 1.6
-            star = QPolygonF([QPointF(cx, cy - r), QPointF(cx + w, cy - w), QPointF(cx + r, cy),
-                              QPointF(cx + w, cy + w), QPointF(cx, cy + r), QPointF(cx - w, cy + w),
-                              QPointF(cx - r, cy), QPointF(cx - w, cy - w)])
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(color)
-            p.drawPolygon(star)
-        return paint
 
-    icon = _canvas(painter_for(QColor("#2F4FD8")))
-    active = _canvas(painter_for(QColor("#FFFFFF")))
+def chat_icon():
+    """The Claude chat panel: the Ask glyph in neutral ink, accent blue while the panel is open."""
+    icon = _canvas(_sparkle_bubble(INK))
+    active = _canvas(_sparkle_bubble(QColor("#2F4FD8")))
     icon.addPixmap(active.pixmap(SIZE * SCALE), QIcon.Mode.Normal, QIcon.State.On)
     return icon
 

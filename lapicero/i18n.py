@@ -181,6 +181,7 @@ SPANISH = {
     "Send": "Enviar",
     "Ask Claude": "Preguntar a Claude",
     "Hide answers": "Ocultar respuestas",
+    "Show or hide the Claude chat": "Mostrar u ocultar el chat de Claude",
     "Model": "Modelo",
     "Effort": "Esfuerzo",
     "How hard Claude thinks: lower answers faster, higher is more thorough":

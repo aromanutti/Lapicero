@@ -129,6 +129,7 @@ class LapiceroWindow(QMainWindow):
         self.ask_panel.follow_up.connect(self.ask_text)
         self.ask_panel.new_chat.connect(self.new_chat)
         self.ask_panel.history_requested.connect(self._show_history)
+        self.ask_panel.visibility_changed.connect(self.chat_button.setChecked)
         row.addWidget(self.ask_panel)
         self.ask_prompt = AskPrompt(root)
         self.ask_prompt.submitted.connect(self._prompt_submitted)
@@ -296,6 +297,16 @@ class LapiceroWindow(QMainWindow):
         self.paper_combo.currentIndexChanged.connect(
             lambda: self._paper_changed(self.paper_combo.currentData()))
         bar.addWidget(self.paper_combo)
+        # Opens the chat without marking an area; lit while the panel is open.
+        self.chat_button = QToolButton()
+        self.chat_button.setObjectName("headerButton")
+        self.chat_button.setIcon(icons.chat_icon())
+        self.chat_button.setIconSize(QSize(22, 22))
+        self.chat_button.setToolTip(tr("Show or hide the Claude chat"))
+        self.chat_button.setAccessibleName(tr("Show or hide the Claude chat"))
+        self.chat_button.setCheckable(True)
+        self.chat_button.clicked.connect(self.toggle_chat)
+        bar.addWidget(self.chat_button)
         self.fullscreen_button = QToolButton()
         self.fullscreen_button.setObjectName("headerButton")
         self.fullscreen_button.setIcon(icons.fullscreen_icon())
@@ -1191,6 +1202,13 @@ class LapiceroWindow(QMainWindow):
     @property
     def _chat_record(self):
         return self.ask_controller.chat_record
+
+    def toggle_chat(self):
+        """Show the Claude chat ready for a typed question, or hide it."""
+        if not self.ask_panel.isHidden():
+            self.ask_panel.hide()
+        else:
+            self.ask_panel.open_chat()
 
     def _close_ask_prompt(self):
         self.ask_controller.close_prompt()

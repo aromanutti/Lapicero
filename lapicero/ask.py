@@ -271,7 +271,14 @@ class AskPanel(QFrame):
     follow_up = Signal(str)
     new_chat = Signal()
     history_requested = Signal()
+    visibility_changed = Signal(bool)  # Shown or hidden by code or its close button.
     THUMBNAIL_SIDE = 480  # Area images are kept this small in the panel and in saved chats.
+
+    def setVisible(self, visible):
+        changed = visible == self.isHidden()
+        super().setVisible(visible)
+        if changed:
+            self.visibility_changed.emit(visible)
 
     def __init__(self, parent=None):
         super().__init__(parent)
