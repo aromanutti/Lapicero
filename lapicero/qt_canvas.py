@@ -4,6 +4,7 @@ The view shows the document from ``offset`` (top-left, never negative) at
 ``zoom``. The document grows right and down without limit.
 """
 
+import functools
 import json
 import math
 import time
@@ -40,6 +41,7 @@ MIN_CURSOR_DOT = 4.0  # Pixels, so thin pens and far zoom still show a tip.
 MAX_CURSOR = 128
 
 
+@functools.lru_cache(maxsize=32)  # Switching tools reuses the cursor instead of redrawing it.
 def tip_cursor(color, diameter, ring=False):
     """A dot (pens, shapes) or ring (eraser) of ``diameter`` screen pixels, hotspot in the center."""
     diameter = max(MIN_CURSOR_DOT, min(float(diameter), MAX_CURSOR - 4))
@@ -128,6 +130,7 @@ class InkCanvas(QWidget):
         self._snap = None  # (kind, clean points, pen point) while a snapped shape is held.
         self._source = None
         self._last_erase = None
+        self._erase_shapes = {}  # Eraser hit areas per stroke, for the gesture in progress.
         self._erase_changed = False
         self._lasso = None
         self._band = None  # Hand tool: (start, end) of the selection box being dragged.
@@ -626,6 +629,7 @@ class InkCanvas(QWidget):
         self._snap = None
         self._source = None
         self._last_erase = None
+        self._erase_shapes = {}
         self._lasso = None
         self._band = None
         self._move_from = None
@@ -839,23 +843,50 @@ class InkCanvas(QWidget):
         if len(stroke.points) == 1:
             px, py = stroke.points[0]
             return math.hypot(x - px, y - py) <= reach
+        return cls._erase_area(stroke, reach).contains(QPointF(x, y))
+
+    @classmethod
+    def _erase_area(cls, stroke, reach):
         stroker = QPainterPathStroker()
         stroker.setWidth(2 * reach)
         stroker.setCapStyle(Qt.PenCapStyle.RoundCap)
         stroker.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        return stroker.createStroke(cls._path(stroke)).contains(QPointF(x, y))
+        return stroker.createStroke(cls._path(stroke))
+
+    def _erase_hits(self, stroke, x, y, reach):
+        """_hits_rendered, keeping each stroke's hit area for the rest of the gesture."""
+        if len(stroke.points) == 1:
+            return self._hits_rendered(stroke, x, y, reach)
+        reach += ink_width(stroke) / 2 + .5
+        entry = self._erase_shapes.get(id(stroke))
+        if entry is None or entry[0] is not stroke or entry[1] != reach:
+            entry = self._erase_shapes[id(stroke)] = (stroke, reach, self._erase_area(stroke, reach))
+        return entry[2].contains(QPointF(x, y))
 
     def _erase(self, point):
         start = self._last_erase or point
         dx, dy = point[0] - start[0], point[1] - start[1]
         steps = max(1, math.ceil(max(abs(dx), abs(dy)) / 5))
-        changed = False
         reach = self.ERASER_RADIUS / self.zoom
-        for i in range(steps + 1):
-            x, y = start[0] + dx * i / steps, start[1] + dy * i / steps
-            changed = self.note.erase_where(
-                lambda stroke: self._box(stroke).adjusted(-reach, -reach, reach, reach).contains(x, y)
-                and self._hits_rendered(stroke, x, y, reach)) or changed
+        samples = [(start[0] + dx * i / steps, start[1] + dy * i / steps) for i in range(steps + 1)]
+        # One cheap pass over plain numbers picks the strokes near this move; only
+        # those are tested exactly. Testing every stroke per 5-unit step through
+        # QRectF calls made erasing on a full page lag.
+        left, right = min(start[0], point[0]) - reach, max(start[0], point[0]) + reach
+        top, bottom = min(start[1], point[1]) - reach, max(start[1], point[1]) + reach
+        hit = set()
+        boxes = self._boxes
+        for stroke in self.note.strokes:
+            entry = boxes.get(id(stroke))  # Inlined _extent: this loop runs per pointer move.
+            if entry is None or entry[0] is not stroke:
+                entry = self._box_entry(stroke)
+            x0, y0, x1, y1 = entry[2]
+            if x0 > right or x1 < left or y0 > bottom or y1 < top:
+                continue
+            if any(x0 - reach <= x <= x1 + reach and y0 - reach <= y <= y1 + reach
+                   and self._erase_hits(stroke, x, y, reach) for x, y in samples):
+                hit.add(id(stroke))
+        changed = bool(hit) and self.note.erase_where(lambda stroke: id(stroke) in hit)
         self._last_erase = point
         if changed:
             self._erase_changed = True
@@ -895,17 +926,24 @@ class InkCanvas(QWidget):
             self._cache[id(stroke)] = entry
         return entry[1:]
 
-    def _box(self, stroke):
-        """Generous bounds for culling, from the points alone: the smoothed curve
-        stays inside their box. Opening a page no longer builds every outline."""
+    def _box_entry(self, stroke):
         entry = self._boxes.get(id(stroke))
         if entry is None or entry[0] is not stroke:
             xs, ys = [p[0] for p in stroke.points], [p[1] for p in stroke.points]
             reach = ink_width(stroke) / 2 + 6  # Antialiased edge plus the usual 5 unit margin.
-            entry = (stroke, QRectF(min(xs) - reach, min(ys) - reach,
-                                    max(xs) - min(xs) + 2 * reach, max(ys) - min(ys) + 2 * reach))
+            x0, y0, x1, y1 = min(xs) - reach, min(ys) - reach, max(xs) + reach, max(ys) + reach
+            entry = (stroke, QRectF(x0, y0, x1 - x0, y1 - y0), (x0, y0, x1, y1))
             self._boxes[id(stroke)] = entry
-        return entry[1]
+        return entry
+
+    def _box(self, stroke):
+        """Generous bounds for culling, from the points alone: the smoothed curve
+        stays inside their box. Opening a page no longer builds every outline."""
+        return self._box_entry(stroke)[1]
+
+    def _extent(self, stroke):
+        """_box as plain (left, top, right, bottom) numbers, for fast loops."""
+        return self._box_entry(stroke)[2]
 
     def _centerline(self, stroke):
         """Simple centre-line path for the halo. Stroking a pressure outline

@@ -386,3 +386,23 @@ def test_cached_tiles_follow_note_lists_changed_in_place(app):
     canvas.note.strokes.append(Stroke(((20, 20), (180, 180)), "#000000", 8.0))
     image = canvas.grab().toImage()
     assert image.pixelColor(100, 100).lightness() < 128
+
+
+def test_erasing_redraws_only_where_the_stroke_was_and_keeps_crossing_ink(app):
+    from PySide6.QtCore import QPointF
+    from lapicero.model import Note, Stroke
+    from lapicero.qt_canvas import InkCanvas
+    horizontal = Stroke(((20, 100), (380, 100)), "#000000", 8.0)
+    vertical = Stroke(((200, 20), (200, 180)), "#000000", 8.0)
+    canvas = InkCanvas(Note(strokes=[horizontal, vertical]))
+    canvas.resize(400, 200)
+    canvas.show()
+    canvas.grab()  # Fill the tile cache before erasing.
+    canvas.set_mode("eraser")
+    canvas._press(QPointF(60, 100), "mouse")
+    canvas._release(QPointF(60, 100), "mouse")
+    assert canvas.note.strokes == [vertical]
+    image = canvas.grab().toImage()
+    assert image.pixelColor(60, 100).lightness() > 240  # Erased ink is gone from the cached tile.
+    assert image.pixelColor(200, 100).lightness() < 128  # Ink crossing the erased stroke is redrawn.
+    assert image.pixelColor(200, 40).lightness() < 128
