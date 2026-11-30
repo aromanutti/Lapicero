@@ -1038,8 +1038,10 @@ class InkCanvas(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         area = event.rect()
-        live = {id(s) for s in self.note.strokes}
-        if len(self._cache) > len(live) + 256:
+        # Prune only when the caches clearly outgrew the note: building the set of
+        # live ids on every repaint cost ~O(strokes) per pen sample.
+        if max(len(self._cache), len(self._boxes)) > len(self.note.strokes) + 256:
+            live = {id(s) for s in self.note.strokes}
             self._cache = {key: value for key, value in self._cache.items() if key in live}
             self._centerlines = {key: value for key, value in self._centerlines.items() if key in live}
             self._boxes = {key: value for key, value in self._boxes.items() if key in live}

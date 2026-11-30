@@ -30,6 +30,8 @@ class TileCache:
         self.strokes = ()
         self.images = ()
         self.excluded = frozenset()
+        self._lists = ()  # Note lists (and their last items) at the last sync.
+        self._sizes = None
 
     def origin(self):
         """Whole-pixel view offset in the zoomed document, so tiles blit exactly."""
@@ -93,9 +95,20 @@ class TileCache:
         the tiles under the items that came, went or changed live/cached side.
         """
         canvas = self.canvas
-        key = (canvas.zoom, canvas.paper, dpr, id(canvas.note), id(canvas.image_store))
-        strokes, images = tuple(canvas.note.strokes), tuple(canvas.note.images)
+        note = canvas.note
+        key = (canvas.zoom, canvas.paper, dpr, id(note), id(canvas.image_store))
         excluded = self._cached_items()
+        # Note edits swap in new lists, so the very same list objects (with the same
+        # length and last item, against in-place edits) mean nothing changed. This
+        # skips copying and comparing every stroke on each repaint while writing.
+        lists = (note.strokes, note.strokes[-1] if note.strokes else None,
+                 note.images, note.images[-1] if note.images else None)
+        sizes = (len(note.strokes), len(note.images))
+        if (key == self.key and excluded == self.excluded and sizes == self._sizes
+                and all(a is b for a, b in zip(lists, self._lists))):
+            return
+        self._lists, self._sizes = lists, sizes
+        strokes, images = tuple(note.strokes), tuple(note.images)
         old_strokes, old_images = self.strokes, self.images
         same = lambda a, b: len(a) == len(b) and all(x is y for x, y in zip(a, b))
         if key != self.key:

@@ -691,3 +691,14 @@ def test_plain_questions_do_not_get_review_instructions(qt, window, monkeypatch)
     window.ask_about(QRectF(30, 30, 100, 70), "¿qué es esto?")
     (_, message), = runs
     assert "first incorrect step" not in _prompt_text(message)
+
+
+def test_answers_web_view_is_created_only_when_the_panel_first_opens(qt, window):
+    panel = window.ask_panel
+    assert panel.view is None  # No Chromium renderer while the chat was never opened.
+    panel.add_question("a1", "Page 1", "hi", png=None)
+    assert panel.view is not None and panel.view.isVisible()
+    view = panel.view
+    panel.hide()
+    panel.show()
+    assert panel.view is view

@@ -14,7 +14,7 @@ from PySide6.QtGui import QColor, QDesktopServices, QImage
 from PySide6.QtWebEngineCore import QWebEnginePage
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (QComboBox, QFrame, QGraphicsDropShadowEffect, QHBoxLayout, QLabel,
-                               QPlainTextEdit, QPushButton, QToolButton, QVBoxLayout)
+                               QPlainTextEdit, QPushButton, QToolButton, QVBoxLayout, QWidget)
 
 from .i18n import tr
 from .icons import history_icon
@@ -308,6 +308,8 @@ class AskPanel(QFrame):
 
     def setVisible(self, visible):
         changed = visible == self.isHidden()
+        if visible:
+            self._ensure_view()
         super().setVisible(visible)
         if changed:
             self.visibility_changed.emit(visible)
@@ -347,14 +349,12 @@ class AskPanel(QFrame):
         header.addWidget(self.close_button)
         layout.addLayout(header)
         layout.addWidget(self._divider())
-        self.view = QWebEngineView()
-        self.view.setPage(_AnswersPage(self.view))
-        self.view.page().setBackgroundColor(QColor("#FFFFFF"))
-        self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+        # The web view (a whole Chromium renderer, well over 100 MB) is built the
+        # first time the panel is shown; this blank widget holds its place.
+        self.view = None
         self._page_ready = False
-        self.view.loadFinished.connect(self._page_loaded)
-        self.view.setUrl(QUrl.fromLocalFile(str(ANSWERS_PAGE)))
-        layout.addWidget(self.view, 1)
+        self._view_slot = QWidget()
+        layout.addWidget(self._view_slot, 1)
         layout.addWidget(self._divider())
         composer = QVBoxLayout()
         composer.setContentsMargins(12, 10, 12, 6)
@@ -387,6 +387,20 @@ class AskPanel(QFrame):
         layout.addLayout(footer)
         self.entries = []  # [ask_id, page name or None, question, answer or None, is_error, image data URL]
         self._render()
+
+    def _ensure_view(self):
+        """Create the answers web view on first use, in place of its placeholder."""
+        if self.view is not None:
+            return
+        self.view = QWebEngineView()
+        self.view.setPage(_AnswersPage(self.view))
+        self.view.page().setBackgroundColor(QColor("#FFFFFF"))
+        self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+        self.view.loadFinished.connect(self._page_loaded)
+        self.view.setUrl(QUrl.fromLocalFile(str(ANSWERS_PAGE)))
+        self.layout().replaceWidget(self._view_slot, self.view)
+        self._view_slot.deleteLater()
+        self._view_slot = None
 
     @staticmethod
     def _divider():

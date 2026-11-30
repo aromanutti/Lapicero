@@ -374,3 +374,15 @@ def test_no_tool_uses_the_crosshair(canvas):
     small = canvas.cursor().pixmap().width()
     canvas.set_zoom(3.0)
     assert canvas.cursor().pixmap().width() > small  # The tip follows zoom.
+
+
+def test_cached_tiles_follow_note_lists_changed_in_place(app):
+    from lapicero.model import Note, Stroke
+    from lapicero.qt_canvas import InkCanvas
+    canvas = InkCanvas(Note())
+    canvas.resize(200, 200)
+    canvas.show()
+    canvas.grab()
+    canvas.note.strokes.append(Stroke(((20, 20), (180, 180)), "#000000", 8.0))
+    image = canvas.grab().toImage()
+    assert image.pixelColor(100, 100).lightness() < 128
