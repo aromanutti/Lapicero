@@ -502,6 +502,15 @@ def test_ask_button_marks_an_area_without_opening_the_chat_panel(qt, window):
     assert window.canvas.mode == "ask" and not window.ask_panel.isVisible()
 
 
+def test_double_clicking_ask_toggles_the_chat_and_keeps_ask_mode(qt, window):
+    QTest.mouseDClick(window.ask_button, Qt.MouseButton.LeftButton)
+    assert window.ask_panel.isVisible() and window.chat_button.isChecked()
+    assert window.canvas.mode == "ask" and window.ask_button.isChecked()
+    QTest.mouseDClick(window.ask_button, Qt.MouseButton.LeftButton)
+    assert not window.ask_panel.isVisible() and not window.chat_button.isChecked()
+    assert window.canvas.mode == "ask" and window.ask_button.isChecked()
+
+
 def test_header_chat_button_toggles_the_chat_panel_and_tracks_it(qt, window, tmp_path):
     fake = tmp_path / "fake_claude.py"
     fake.write_text(FAKE_CLAUDE, encoding="utf-8")

@@ -72,8 +72,9 @@ SPANISH = {
     "Shapes{key}: drag to draw": "Formas{key}: arrastra para dibujar",
     "Engineering elements: drag to place axes or symbols":
         "Elementos de ingeniería: arrastra para colocar ejes o símbolos",
-    "Ask Claude{key}: drag a box around something, then type a question":
-        "Preguntar a Claude{key}: enmarca algo con un recuadro y escribe una pregunta",
+    "Ask Claude{key}: drag a box around something, then type a question. Double-click to show or hide the chat":
+        "Preguntar a Claude{key}: enmarca algo con un recuadro y escribe una pregunta. "
+        "Doble clic para mostrar u ocultar el chat",
     "Ask": "Preguntar",
     "Leave fullscreen{key}": "Salir de pantalla completa{key}",
     "Width (1–{max}):": "Grosor (1–{max}):",

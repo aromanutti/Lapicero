@@ -426,11 +426,13 @@ class LapiceroWindow(QMainWindow):
         tools.addButton(self.diagram_button)
         self.ask_button = self._key_tip(
             self._tool_button(bar, icons.ask_icon(), "", True),
-            "Ask Claude{key}: drag a box around something, then type a question", "ask")
+            "Ask Claude{key}: drag a box around something, then type a question. Double-click to show or hide the chat",
+            "ask")
         self.ask_button.setObjectName("askButton")
         self.ask_button.setText(tr("Ask"))
         self.ask_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.ask_button.clicked.connect(self._ask_mode)
+        self.ask_button.installEventFilter(self)  # Double-click shows or hides the chat.
         tools.addButton(self.ask_button)
         # The header is hidden in fullscreen, so the way out moves onto the toolbar.
         self.exit_fullscreen_button = self._key_tip(self._tool_button(bar, icons.fullscreen_icon(), ""),
@@ -758,6 +760,11 @@ class LapiceroWindow(QMainWindow):
             if watched is self.view and event.type() == QEvent.Type.Resize:
                 self._round_view()
             self._place_toolbar()
+        if event.type() == QEvent.Type.MouseButtonDblClick and watched is getattr(self, "ask_button", None) \
+                and event.button() == Qt.MouseButton.LeftButton:
+            if self.canvas.mode != "ask":
+                self.ask_button.click()  # Usually the first click already picked the Ask tool.
+            self.toggle_chat()
         if watched is self.canvas and event.type() == QEvent.Type.KeyPress and self.canvas.isEnabled():
             action = self._canvas_keys.get(keymap.event_text(event))
             if action is not None:
