@@ -44,7 +44,7 @@ def window(qt, tmp_path, monkeypatch):
     widget.canvas.note.add_stroke(Stroke(((40, 40), (120, 90)), "#202020", 3))
     qt.processEvents()
     yield widget
-    widget.library._saved = widget.library._data()
+    widget.library.mark_saved()
     widget.close()
 
 
@@ -344,7 +344,7 @@ def test_ask_passes_chosen_model_and_effort_and_remembers_them(qt, window, tmp_p
         assert reopened.ask_effort_combo.currentData() == "low"
         assert reopened.toolbar_size == settings["toolbar_size"]
     finally:
-        reopened.library._saved = reopened.library._data()
+        reopened.library.mark_saved()
         reopened.close()
 
 
@@ -604,7 +604,7 @@ def test_history_survives_restart_and_marks_interrupted_questions(qt, window, tm
         assert entry[3] == "No answer: the question was interrupted." and entry[4] is True
         assert reopened.ask_panel.input.isEnabled()  # Not stuck waiting forever.
     finally:
-        reopened.library._saved = reopened.library._data()
+        reopened.library.mark_saved()
         reopened.close()
 
 

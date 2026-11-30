@@ -1,13 +1,14 @@
 """Qt library window for local, page-based handwritten notes."""
 
+from concurrent.futures import ThreadPoolExecutor
 import html
 import json
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPoint, QRectF, QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QKeySequence, QPainterPath, QRegion
 from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QFrame,
-                               QGraphicsOpacityEffect, QGridLayout, QHBoxLayout,
+                               QGridLayout, QHBoxLayout,
                                QApplication, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu,
                                QHeaderView, QMessageBox, QPushButton, QSlider, QStackedWidget,
                                QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
@@ -26,7 +27,7 @@ from .model import Note, NoteFormatError
 from .paths import bridge_info_path, default_library_path
 from .qt_canvas import CanvasView, InkCanvas
 from .toolbar import (DEFAULT_TOOLBAR, PEN_PRESETS, TOOLBAR_GROUPS, TOOLBAR_ITEMS, TOOLBAR_SIZES,
-                      FloatingToolbar, PenPreset, clean_toolbar_items, saved_toolbar_items)
+                      FloatingToolbar, PenPreset, ToolbarGhost, clean_toolbar_items, saved_toolbar_items)
 from .widgets import SegmentedControl, SettingsDialog, link_choices
 
 
@@ -39,6 +40,8 @@ SHAPE_NAMES = {"line": "Line", "arrow": "Arrow", "rectangle": "Rectangle",
 DIAGRAM_NAMES = {"axes_xy": "XY axes", "axes_xyz": "XYZ axes (3D)", "integral": "Integral"}
 MAX_WIDTH = 40
 DRAWING_OPACITY = .25  # Toolbar fades while the pen is down, so ink below stays visible.
+# The pen lifts for a moment between strokes; the toolbar stays faded this long after one.
+FADE_HOLD_MS = 900
 UI_SETTINGS = "ui.json"  # Window preferences beside the library file.
 # Save once the pen has rested this long: writing a whole library after every
 # stroke froze the app between letters. Close and Ctrl+S still save at once.
@@ -48,9 +51,16 @@ POINTER_HINTS = "wheel scroll · Shift+wheel sideways · Ctrl+wheel zoom"
 
 
 class LapiceroWindow(QMainWindow):
+    _written = Signal(object, object)  # A background write ended: (its PendingSave, error or None).
+
     def __init__(self, library_path=None, autosave_delay_ms=AUTOSAVE_DELAY_MS, ai_bridge=False):
         super().__init__()
         self._unsaved = False
+        self._revision = 0  # Counts edits, so a background save knows if it caught the latest.
+        # Autosave writes the file on this thread: writing a large library froze the UI.
+        self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lapicero-save")
+        self._writing = None  # (PendingSave, future, revision) while a background write runs.
+        self._written.connect(self._background_written)
         self._autosave_delay = autosave_delay_ms
         self._autosave = QTimer(self)
         self._autosave.setSingleShot(True)
@@ -360,9 +370,11 @@ class LapiceroWindow(QMainWindow):
         bar.customContextMenuRequested.connect(
             lambda position: self.toolbar_menu().exec(bar.mapToGlobal(position)))
         self.toolbar = bar
-        self._fade = QGraphicsOpacityEffect(bar)
-        self._fade.setEnabled(False)
-        bar.setGraphicsEffect(self._fade)
+        self._ghost = ToolbarGhost(self.workspace)  # Stands in, faded, while the pen is down.
+        self._ghost.entered.connect(self._unfade_toolbar)
+        self._unfade = QTimer(self)
+        self._unfade.setSingleShot(True)
+        self._unfade.timeout.connect(self._unfade_toolbar)
         self.canvas.gesture_changed.connect(self._drawing)
         self.sidebar_button = self._tool_button(bar, icons.sidebar_icon(), "Show/hide sidebar", True)
         self.sidebar_button.setChecked(True)
@@ -721,11 +733,20 @@ class LapiceroWindow(QMainWindow):
             pass
 
     def _drawing(self, active):
-        self._fade.setOpacity(DRAWING_OPACITY)
-        self._fade.setEnabled(active)
+        if active:
+            self._unfade.stop()
+            if self.toolbar.isVisible():
+                self._ghost.cover(self.toolbar, DRAWING_OPACITY)
+        elif self._ghost.isVisible():
+            self._unfade.start(FADE_HOLD_MS)  # Writing usually goes on after a short lift.
+
+    def _unfade_toolbar(self):
+        if not self.canvas.gesture_active:
+            self._unfade.stop()
+            self._ghost.uncover(self.toolbar)
 
     def toolbar_opacity(self):
-        return self._fade.opacity() if self._fade.isEnabled() else 1.0
+        return self._ghost.opacity if self._ghost.isVisible() else 1.0
 
     def _place_toolbar(self):
         """Center the floating toolbar over the page area, just below its top edge."""
@@ -939,6 +960,7 @@ class LapiceroWindow(QMainWindow):
 
     def save(self):
         self._autosave.stop()
+        self._wait_for_write()  # One write at a time, in order.
         try:
             self.library.path.parent.mkdir(parents=True, exist_ok=True)
             self.library.save()
@@ -962,6 +984,7 @@ class LapiceroWindow(QMainWindow):
 
     def _changed(self):
         self._unsaved = True
+        self._revision += 1
         if self._autosave_delay <= 0:
             self.save()
             return
@@ -970,10 +993,41 @@ class LapiceroWindow(QMainWindow):
         self._autosave.start(self._autosave_delay)
 
     def _autosave_now(self):
-        if self.canvas.gesture_active:
-            self._autosave.start(self._autosave_delay)  # Never stall a stroke in progress.
-        else:
-            self.save()
+        if self.canvas.gesture_active or self._writing is not None:
+            self._autosave.start(self._autosave_delay)  # Never stall a stroke; one write at a time.
+            return
+        try:
+            self.library.path.parent.mkdir(parents=True, exist_ok=True)
+            pending = self.library.prepare_save()
+        except (OSError, ValueError) as exc:
+            self._report_error(tr("Library save failed"), exc)
+            self._title()
+            return
+        future = self._writer.submit(self.library.write_save, pending)
+        self._writing = (pending, future, self._revision)
+        future.add_done_callback(lambda done: self._written.emit(pending, done.exception()))
+
+    def _wait_for_write(self):
+        """Finish a background write now (Save, close and structure edits wait for it)."""
+        if self._writing is not None:
+            pending, future, _ = self._writing
+            self._background_written(pending, future.exception())  # Blocks until it ends.
+
+    def _background_written(self, pending, error):
+        if self._writing is None or self._writing[0] is not pending:
+            return  # Already handled by _wait_for_write.
+        revision = self._writing[2]
+        self._writing = None
+        if error is not None:
+            self._report_error(tr("Library save failed"), error)
+            self._title()
+            return
+        self.library.finish_save(pending)
+        self._save_error_shown = False
+        if revision == self._revision:  # Nothing changed while it was written.
+            self._unsaved = False
+            self._set_status(tr("Saved"), tr("All changes saved to {path}", path=self.library.path))
+        self._title()
 
     def _name(self, title, initial=""):
         value, accepted = QInputDialog.getText(self, tr(title), tr("Name:"), text=initial)
@@ -1242,6 +1296,7 @@ class LapiceroWindow(QMainWindow):
             self.bridge = None
         QApplication.sendPostedEvents()
         self.canvas.finalize_current_gesture()
+        self._wait_for_write()
         if self._autosave.isActive():
             self.save()  # Flush the pending autosave; a failure falls through to the prompt.
         if not self.library.dirty:

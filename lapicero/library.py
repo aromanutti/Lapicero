@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 from uuid import uuid4
 
@@ -160,28 +161,37 @@ def _section(child, seen):
     return Section(cid, cname, pages, [_section(nested, seen) for nested in child["sections"]])
 
 
-def _section_data(section):
+def _section_data(section, strokes_data=None):
+    """Plain data of a section; strokes_data, when given, stands in for each page's stroke list."""
     data = {"id": section.id, "name": section.name, "pages": [
         {"id": page.id, "name": page.name,
-         "strokes": [stroke.to_data() for stroke in page.note.strokes],
+         "strokes": ([stroke.to_data() for stroke in page.note.strokes] if strokes_data is None
+                     else strokes_data(page.note.strokes)),
          "paper": page.paper,
          "images": [image.to_data() for image in page.note.images]}
         for page in section.pages]}
     # Only write the key when needed, so libraries without nesting keep their old format.
     if section.sections:
-        data["sections"] = [_section_data(child) for child in section.sections]
+        data["sections"] = [_section_data(child, strokes_data) for child in section.sections]
     return data
 
 
-def _subject_data(subject):
+def _subject_data(subject, strokes_data=None):
     data = {"id": subject.id, "name": subject.name,
-            "sections": [_section_data(section) for section in subject.sections]}
+            "sections": [_section_data(section, strokes_data) for section in subject.sections]}
     # Only write icon keys when set, so libraries without icons keep their old format.
     if subject.icon:
         data["icon"] = subject.icon
         if subject.icon_color:
             data["icon_color"] = subject.icon_color
     return data
+
+
+def _section_snapshot(section):
+    return (section.id, section.name,
+            tuple((page.id, page.name, page.paper, tuple(page.note.strokes), tuple(page.note.images))
+                  for page in section.pages),
+            tuple(_section_snapshot(child) for child in section.sections))
 
 
 def _walk(sections):
@@ -218,6 +228,13 @@ def _parse(data):
     return subjects
 
 
+class PendingSave:
+    """A save taken by Library.prepare_save: the target, its bytes, and what they hold."""
+
+    def __init__(self, target, contents, snapshot, notes):
+        self.target, self.contents, self.snapshot, self.notes = target, contents, snapshot, notes
+
+
 class Library:
     """Ordered local hierarchy; edits to each page's Note remain page-local.
 
@@ -228,18 +245,58 @@ class Library:
     def __init__(self, subjects=None, path=None):
         self.subjects = list(subjects) if subjects is not None else []
         self.path = Path(path) if path is not None else None
-        self._saved = None if subjects is None else self._data()
+        self._saved = None if subjects is None else self._snapshot()
         self._owned_path = None
         self._owned_bytes = None
+        self._fragments = {}  # id(stroke) -> (stroke, its JSON text); strokes are immutable.
 
     def _data(self):
         return {"version": LIBRARY_VERSION, "subjects": [_subject_data(subject)
             for subject in self.subjects]}
 
+    def _snapshot(self):
+        """The tree with each page's strokes and pictures by identity: cheap to take and compare."""
+        return tuple((subject.id, subject.name, subject.icon, subject.icon_color,
+                      tuple(_section_snapshot(section) for section in subject.sections))
+                     for subject in self.subjects)
+
+    def mark_saved(self):
+        """Treat the library as matching what is on disk."""
+        self._saved = self._snapshot()
+
     @property
     def dirty(self):
-        return self._data() != (self._saved if self._saved is not None else
-                                {"version": LIBRARY_VERSION, "subjects": []})
+        return self._snapshot() != (self._saved if self._saved is not None else ())
+
+    def _encode(self):
+        """The library as JSON text, the same as json.dumps(self._data()).
+
+        Each stroke's JSON is kept between saves, so only new ink is encoded.
+        Encoding every stroke on each autosave froze a large library for seconds.
+        """
+        fragments, kept = self._fragments, {}
+        token = uuid4().hex
+        lists = []
+
+        def strokes_data(strokes):
+            parts = []
+            for stroke in strokes:
+                entry = fragments.get(id(stroke))
+                if entry is None or entry[0] is not stroke:
+                    entry = (stroke, json.dumps(stroke.to_data(), allow_nan=False))
+                kept[id(stroke)] = entry
+                parts.append(entry[1])
+            lists.append("[" + ", ".join(parts) + "]")
+            return f"\x00{token}:{len(lists) - 1}\x00"  # Replaced by the list's JSON below.
+
+        skeleton = {"version": LIBRARY_VERSION, "subjects": [_subject_data(subject, strokes_data)
+            for subject in self.subjects]}
+        text = json.dumps(skeleton, allow_nan=False)
+        self._fragments = kept
+        # Each stand-in, as json.dumps wrote it: "\u0000<token>:<index>\u0000" with its quotes.
+        opening, closing = json.dumps(f"\x00{token}:")[:-1], json.dumps("\x00")[1:]
+        marker = re.compile(re.escape(opening) + r"(\d+)" + re.escape(closing))
+        return marker.sub(lambda match: lists[int(match.group(1))], text)
 
     def subject(self, identifier):
         for subject in self.subjects:
@@ -466,12 +523,28 @@ class Library:
             raise ValueError("Cannot overwrite an unowned existing file")
 
     def save(self, path=None):
+        pending = self.prepare_save(path)
+        self.write_save(pending)
+        self.finish_save(pending)
+
+    def prepare_save(self, path=None):
+        """Take what to write now (fast, on the thread that edits the library).
+
+        Pass the result to write_save, which may run on another thread, then to
+        finish_save back on this one. Edits made in between are left for the next save.
+        """
         target = Path(path) if path is not None else self.path
         if target is None:
             raise ValueError("Choose a library path first")
         self._validate()  # Reject invalid direct mutations before writing anything.
-        data = self._data()
-        contents = json.dumps(data, allow_nan=False).encode("utf-8")
+        notes = [(page.note, tuple(page.note.strokes), tuple(page.note.images))
+                 for section in self.all_sections() for page in section.pages]
+        return PendingSave(target, self._encode().encode("utf-8"), self._snapshot(), notes)
+
+    def write_save(self, pending):
+        """Write a prepared save to disk atomically. Reads the library's ownership only,
+        so it may run on another thread while the library is being edited."""
+        target, contents = pending.target, pending.contents
         self._check_target(target)
         temporary = None
         try:
@@ -486,10 +559,12 @@ class Library:
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
-        self.path = target
-        self._owned_path = target.absolute()
-        self._owned_bytes = contents
-        self._saved = data
-        for section in self.all_sections():
-            for page in section.pages:
-                page.note.mark_saved()
+
+    def finish_save(self, pending):
+        """Record a written save: the library now owns the file and matches the snapshot."""
+        self.path = pending.target
+        self._owned_path = pending.target.absolute()
+        self._owned_bytes = pending.contents
+        self._saved = pending.snapshot
+        for note, strokes, images in pending.notes:
+            note.mark_saved(strokes, images)

@@ -139,9 +139,10 @@ class Note:
     def dirty(self):
         return tuple(self.strokes) != self._saved or tuple(self.images) != self._saved_images
 
-    def mark_saved(self):
-        self._saved = tuple(self.strokes)
-        self._saved_images = tuple(self.images)
+    def mark_saved(self, strokes=None, images=None):
+        """Treat the current ink, or the given strokes and images, as what is saved."""
+        self._saved = tuple(self.strokes if strokes is None else strokes)
+        self._saved_images = tuple(self.images if images is None else images)
 
     def _state(self):
         return tuple(self.strokes), tuple(self.images)

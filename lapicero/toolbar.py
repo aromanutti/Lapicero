@@ -1,8 +1,8 @@
 """The floating toolbar: its card widget, pen presets, and which items it can show."""
 
-from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QColor, QPainter
-from PySide6.QtWidgets import QFrame, QHBoxLayout
+from PySide6.QtCore import QPoint, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPixmap, QRegion
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QWidget
 
 from . import theme
 
@@ -59,8 +59,8 @@ def clean_toolbar_items(items):
 class FloatingToolbar(QFrame):
     """Floating card of tools over the page, with its own soft shadow.
 
-    The card and shadow are painted here rather than with a QGraphicsEffect, so the
-    toolbar keeps its single effect slot for fading while the pen is down.
+    The card and shadow are painted here rather than with a QGraphicsEffect, which
+    would re-render the whole strip on every repaint below it.
     """
 
     SHADOW = (8, 2, 8, 12)  # Left, top, right and bottom room for the shadow.
@@ -120,6 +120,54 @@ class FloatingToolbar(QFrame):
                 self._layout.addSpacing(5)
             else:
                 self._layout.addWidget(widget)
+
+
+class ToolbarGhost(QWidget):
+    """A faded picture of a toolbar, shown in its place while the pen is down.
+
+    A QGraphicsOpacityEffect re-rendered the whole toolbar off-screen on every
+    repaint below it, so ink drawn near the toolbar lagged. The picture is taken
+    once and blitted with one translucent draw.
+    """
+
+    entered = Signal()  # The pointer reached the faded toolbar: show the real one.
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.opacity = 1.0
+        self._picture = QPixmap()
+        self.hide()
+
+    def cover(self, toolbar, opacity):
+        """Take a picture of the toolbar and stand in for it, faded to opacity."""
+        dpr = toolbar.devicePixelRatioF()
+        picture = QPixmap(toolbar.size() * dpr)
+        picture.setDevicePixelRatio(dpr)
+        picture.fill(Qt.GlobalColor.transparent)
+        toolbar.render(picture, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
+        self._picture, self.opacity = picture, opacity
+        self.setGeometry(toolbar.geometry())
+        self.show()
+        self.raise_()
+        toolbar.hide()
+
+    def uncover(self, toolbar):
+        if self.isVisible():
+            toolbar.show()
+            self.hide()
+            self._picture = QPixmap()
+
+    def enterEvent(self, event):
+        self.entered.emit()
+
+    def mousePressEvent(self, event):
+        self.entered.emit()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setOpacity(self.opacity)
+        painter.drawPixmap(0, 0, self._picture)
 
 
 class PenPreset:

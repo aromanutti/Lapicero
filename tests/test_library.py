@@ -432,3 +432,25 @@ def test_subject_icon_and_color_round_trip_and_stay_optional(tmp_path):
         {"id": "a", "name": "A", "sections": [], "icon": "∫", "icon_color": "red"}]}), encoding="utf-8")
     with pytest.raises(LibraryFormatError):
         Library.load(bad)
+
+
+def test_saves_reuse_stroke_json_and_write_exactly_what_json_dumps_would(tmp_path, monkeypatch):
+    library, subject, section, page = make_page()
+    library.rename_subject(subject.id, 'Odd "\u0000name" ✓')  # Text that must not be mistaken for a stand-in.
+    first = Stroke(((1.5, 2.25), (3, 4)), "#202020", 3.0, (0.5, 1.0))
+    page.note.add_stroke(first)
+    path = tmp_path / "library.json"
+    library.save(path)
+    assert path.read_bytes() == json.dumps(library._data(), allow_nan=False).encode("utf-8")
+    encoded = []
+    original = Stroke.to_data
+    monkeypatch.setattr(Stroke, "to_data", lambda stroke: encoded.append(stroke) or original(stroke))
+    second = Stroke(((5, 6),), "#b73535", 2.0)
+    page.note.add_stroke(second)
+    library.save()
+    assert encoded == [second]  # The stroke saved before is not encoded again.
+    page.note.erase_where(lambda stroke: stroke is first)
+    library.save()
+    assert path.read_bytes() == json.dumps(library._data(), allow_nan=False).encode("utf-8")
+    assert not library.dirty
+    assert Library.load(path).page(page.id).note.strokes == [second]

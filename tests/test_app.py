@@ -7,7 +7,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox
 
-from lapicero.app import LapiceroWindow
+from lapicero.app import FADE_HOLD_MS, LapiceroWindow
 from lapicero.library import Library
 from lapicero.model import Note, Stroke
 
@@ -25,7 +25,7 @@ def window(qt, tmp_path):
     yield widget
     # Immediate autosave keeps assertions synchronous; debounced saving has its own tests.
     # Tests explicitly resolve dirty work; cleanup must never trigger a modal dialog.
-    widget.library._saved = widget.library._data()
+    widget.library.mark_saved()
     widget.close()
 
 
@@ -94,7 +94,7 @@ def test_language_choice_is_saved_for_the_next_start(window, qt, tmp_path):
         assert spanish.ask_model_combo.itemText(0) == "Predeterminado de Claude Code"
         assert spanish.ask_model_combo.itemData(0) is None  # Values stay untranslated.
     finally:
-        spanish.library._saved = spanish.library._data()
+        spanish.library.mark_saved()
         spanish.close()
         i18n.set_language("en")
 
@@ -584,6 +584,8 @@ def test_toolbar_fades_while_drawing(window, monkeypatch):
     window.canvas.mouseReleaseEvent(QMouseEvent(QEvent.Type.MouseButtonRelease, point, point, point,
                                                 Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton,
                                                 Qt.KeyboardModifier.NoModifier))
+    assert window.toolbar_opacity() < .5  # Still faded: the pen lifts briefly between strokes.
+    QTest.qWait(FADE_HOLD_MS + 200)
     assert window.toolbar_opacity() == 1
 
 
@@ -606,7 +608,7 @@ def debounced(qt, tmp_path):
     widget.show()
     qt.processEvents()
     yield widget
-    widget.library._saved = widget.library._data()
+    widget.library.mark_saved()
     widget._autosave.stop()
     widget.close()
 
@@ -624,6 +626,15 @@ def press(window, kind, x, y):
     getattr(window.canvas, "mouse" + kind.title() + "Event")(event)
 
 
+def run_event_loop(ms):
+    """Wait in a real event loop, like the app's: QTest.qWait keeps the GIL, so the
+    background autosave thread could not write meanwhile."""
+    from PySide6.QtCore import QEventLoop, QTimer
+    loop = QEventLoop()
+    QTimer.singleShot(ms, loop.quit)
+    loop.exec()
+
+
 def saved_strokes(window, page):
     return len(Library.load(window.library.path).page(page.id).note.strokes)
 
@@ -634,7 +645,7 @@ def test_ink_autosaves_after_a_pause_not_on_every_stroke(debounced, monkeypatch)
     tap(debounced, 60, 300)
     assert len(page.note.strokes) == 2 and saved_strokes(debounced, page) == 0
     assert debounced.status.text() == "Saving…" and debounced.windowTitle().startswith("*")
-    QTest.qWait(400)
+    run_event_loop(400)
     assert saved_strokes(debounced, page) == 2 and not debounced.library.dirty
     assert debounced.status.text() == "Saved" and not debounced.windowTitle().startswith("*")
 
@@ -643,11 +654,11 @@ def test_autosave_waits_while_pen_is_down(debounced, monkeypatch):
     _, _, page = populate(debounced, monkeypatch)
     tap(debounced, 40, 300)
     press(debounced, "press", 80, 300)
-    QTest.qWait(400)
+    run_event_loop(400)
     assert saved_strokes(debounced, page) == 0
     press(debounced, "move", 120, 320)
     press(debounced, "release", 120, 320)
-    QTest.qWait(400)
+    run_event_loop(400)
     assert saved_strokes(debounced, page) == 2
 
 
@@ -787,7 +798,7 @@ def test_toolbar_items_can_be_removed_added_and_reordered_from_settings(window, 
         assert toolbar_row(again) == saved["toolbar_items"]
         assert again.settings_dialog.toolbar_items() == saved["toolbar_items"]
     finally:
-        again.library._saved = again.library._data()
+        again.library.mark_saved()
         again.close()
 
 
@@ -935,7 +946,7 @@ def test_recording_a_new_shortcut_rebinds_saves_and_survives_a_restart(window, m
         assert again.shortcut_keys["eraser"] == "X" and again.shortcut_keys["lasso"] == "L"
         assert again.eraser_button.toolTip() == "Eraser (X)"
     finally:
-        again.library._saved = again.library._data()
+        again.library.mark_saved()
         again.close()
 
 
@@ -1147,3 +1158,55 @@ def test_subject_icons_show_on_cards_and_sidebar_and_are_saved(window, monkeypat
     picker = IconPicker("∫", "#D44C47")
     picker.remove_icon()
     assert picker.result_icon() == ("", "")
+
+
+def test_faded_toolbar_stays_between_strokes_and_returns_when_the_pointer_reaches_it(window, monkeypatch):
+    populate(window, monkeypatch)
+    window._drawing(True)
+    assert not window.toolbar.isVisible() and window._ghost.isVisible()
+    assert window._ghost.geometry() == window.toolbar.geometry()
+    window._drawing(False)
+    window._drawing(True)  # The next stroke starts before the hold ends: no flicker.
+    window._drawing(False)
+    assert window._ghost.isVisible()
+    window._ghost.entered.emit()  # What the pointer entering the faded toolbar sends.
+    assert window.toolbar.isVisible() and not window._ghost.isVisible()
+
+
+def test_autosave_writes_in_the_background_and_keeps_edits_made_meanwhile(debounced, monkeypatch):
+    _, _, page = populate(debounced, monkeypatch)
+    tap(debounced, 40, 300)
+    debounced._autosave.stop()
+    debounced._autosave_now()
+    assert debounced._writing is not None  # Handed to the writer thread; the UI goes on.
+    tap(debounced, 60, 300)  # Ink added while the first write runs.
+    run_event_loop(500)
+    assert debounced._writing is None
+    assert saved_strokes(debounced, page) == 2 and not debounced.library.dirty
+    assert debounced.status.text() == "Saved" and not debounced.windowTitle().startswith("*")
+
+
+def test_save_and_close_wait_for_a_background_write(debounced, monkeypatch):
+    _, _, page = populate(debounced, monkeypatch)
+    tap(debounced, 40, 300)
+    debounced._autosave_now()
+    assert debounced.save()  # Waits for the write in flight, then saves again in order.
+    assert debounced._writing is None and saved_strokes(debounced, page) == 1
+
+
+def test_failed_background_write_is_reported_and_keeps_work_unsaved(debounced, monkeypatch):
+    _, _, page = populate(debounced, monkeypatch)
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[1:]))
+
+    def fail(pending):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(debounced.library, "write_save", fail)
+    tap(debounced, 40, 300)
+    debounced._autosave.stop()
+    debounced._autosave_now()
+    run_event_loop(200)
+    assert debounced._writing is None and debounced.library.dirty
+    assert warnings and "disk full" in warnings[0][1]
+    assert debounced.status.text() == "Not saved" and debounced.windowTitle().startswith("*")

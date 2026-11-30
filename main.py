@@ -3,10 +3,9 @@
 import os
 import sys
 
-from PySide6.QtWidgets import QApplication
-
 from lapicero.app import LapiceroWindow
 from lapicero.icons import app_icon
+from lapicero.perf import create_application
 
 
 def main():
@@ -15,7 +14,7 @@ def main():
         import ctypes
 
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Lapicero.Notes")
-    app = QApplication(sys.argv)
+    app = create_application(sys.argv)  # Set LAPICERO_PERF_LOG to log slow events.
     app.setWindowIcon(app_icon())
     # The AI bridge lets local AI tools see and write ink; set LAPICERO_AI_BRIDGE=0 to turn it off.
     window = LapiceroWindow(ai_bridge=os.environ.get("LAPICERO_AI_BRIDGE", "1") != "0")
